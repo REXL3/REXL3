@@ -1,0 +1,2437 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.">
+      
+      
+      
+        <link rel="canonical" href="https://rexl3.github.io/REXL3/v0.1.7/user/api/chat-completions/">
+      
+      
+        <link rel="prev" href="../">
+      
+      
+        <link rel="next" href="../errors-and-limits/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+    
+    
+      
+        <title>Chat completions - REXL3</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#chat-completions" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="REXL3" class="md-header__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            REXL3
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Chat completions
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="REXL3" class="md-nav__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    REXL3
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    REXL3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../reference/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenAPI document
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../reference/metrics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../reference/models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Models and profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/cluster-transport/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cluster transport
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/licence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Licence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/memory-planning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory planning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/model-families/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model families
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/quantizer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The quantizer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/reading-a-receipt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reading a receipt
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Releases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/reproducible-builds/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reproducible builds
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../technical/speculation-and-exactness/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculation and exactness
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../choosing-a-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choosing a model and profile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../for-agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    For agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install and doctor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../known-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../launcher/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../quantize-to-serve/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantize a checkpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Securing the endpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../single-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Single-node setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../two-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../upgrading/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrading
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_14" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_4_14" id="__nav_4_14_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Api
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_14_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_4_14">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Api
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#a-first-request" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A first request
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#request-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Request fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#refused-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refused fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#structured-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Structured output
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sampling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sampling
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Sampling">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sampling-penalties" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sampling penalties
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#seeds-and-repeatable-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Seeds and repeatable output
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-reply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The reply
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The reply">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#response-headers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Response headers
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#streaming" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Streaming
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Errors
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../errors-and-limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors and limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-endpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other endpoints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../thinking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Thinking and effort
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Images
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#a-first-request" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A first request
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#request-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Request fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#refused-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refused fields
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#structured-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Structured output
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sampling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sampling
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Sampling">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sampling-penalties" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sampling penalties
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#seeds-and-repeatable-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Seeds and repeatable output
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-reply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The reply
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The reply">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#response-headers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Response headers
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#streaming" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Streaming
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Errors
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="chat-completions">Chat completions<a class="headerlink" href="#chat-completions" title="Permanent link">&para;</a></h1>
+<p><code>POST /v1/chat/completions</code> answers a conversation. This page lists every field the server reads, what it refuses, and
+what the reply holds. Thinking, tools, images and the prefix cache have their own pages.</p>
+<h2 id="a-first-request">A first request<a class="headerlink" href="#a-first-request" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>curl<span class="w"> </span>-s<span class="w"> </span>http://127.0.0.1:<span class="nv">$PORT</span>/v1/chat/completions<span class="w"> </span>-H<span class="w"> </span><span class="s1">'content-type: application/json'</span><span class="w"> </span>-d<span class="w"> </span><span class="s1">'{</span>
+<span class="s1">  "model": "&lt;id from /v1/models&gt;",</span>
+<span class="s1">  "messages": [{"role": "user", "content": "In two sentences, what is a hash table?"}],</span>
+<span class="s1">  "max_tokens": 512</span>
+<span class="s1">}'</span>
+</code></pre></div>
+<h2 id="request-fields">Request fields<a class="headerlink" href="#request-fields" title="Permanent link">&para;</a></h2>
+<p>Unknown fields are refused with <code>400</code> and <code>unsupported request field: &lt;name&gt;</code>. A field sent as <code>null</code> counts as absent.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Default</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>model</code></td>
+<td>string</td>
+<td>the served model</td>
+<td>Must equal <code>id</code> from <code>/v1/models</code> (or a configured alias). Otherwise <code>404</code> <code>model_not_found</code></td>
+</tr>
+<tr>
+<td><code>messages</code></td>
+<td>list</td>
+<td>required</td>
+<td>1 to 10,000 messages. Roles <code>system</code>, <code>user</code>, <code>assistant</code>, <code>tool</code>. <code>content</code> is a string or a list of parts (<code>text</code>, and <code>image_url</code> on profiles that take images). An assistant message may have <code>content</code> null and <code>tool_calls</code></td>
+</tr>
+<tr>
+<td><code>max_completion_tokens</code>, <code>max_tokens</code></td>
+<td>positive integer</td>
+<td>16,384, or what is left of the window if less</td>
+<td>Both are checked; <code>max_completion_tokens</code> wins when both are sent. A value larger than the room left in the window is cut to that room</td>
+</tr>
+<tr>
+<td><code>temperature</code>, <code>top_p</code>, <code>min_p</code>, <code>top_k</code></td>
+<td>number</td>
+<td>see "Sampling"</td>
+<td></td>
+</tr>
+<tr>
+<td><code>uncapped_top_k</code></td>
+<td>boolean</td>
+<td><code>false</code></td>
+<td>No <code>top_k</code> cutoff, exactly. See "Sampling"</td>
+</tr>
+<tr>
+<td><code>seed</code></td>
+<td>non-negative integer</td>
+<td>none</td>
+<td>See "Seeds and repeatable output"</td>
+</tr>
+<tr>
+<td><code>stop</code></td>
+<td>string or list of strings</td>
+<td>none</td>
+<td>At most 16 strings, each at most 1,024 bytes. Empty strings are dropped</td>
+</tr>
+<tr>
+<td><code>stream</code></td>
+<td>boolean</td>
+<td><code>false</code></td>
+<td>Server-sent events</td>
+</tr>
+<tr>
+<td><code>stream_options</code></td>
+<td>object</td>
+<td>none</td>
+<td>Only <code>include_usage</code> (boolean)</td>
+</tr>
+<tr>
+<td><code>tools</code>, <code>tool_choice</code>, <code>parallel_tool_calls</code></td>
+<td></td>
+<td></td>
+<td>See the tools page</td>
+</tr>
+<tr>
+<td><code>chat_template_kwargs</code></td>
+<td>object</td>
+<td><code>{}</code></td>
+<td>Passed to the model's chat template. The thinking controls go here; see the thinking page</td>
+</tr>
+<tr>
+<td><code>reasoning_effort</code> and other top-level reasoning fields</td>
+<td></td>
+<td></td>
+<td>Only those the model offers; see the thinking page</td>
+</tr>
+<tr>
+<td><code>prefix_cache</code></td>
+<td>boolean</td>
+<td><code>true</code></td>
+<td><code>false</code> skips the prefix cache for this request: nothing is looked up or stored</td>
+</tr>
+<tr>
+<td><code>draft</code></td>
+<td>boolean</td>
+<td><code>true</code></td>
+<td><code>false</code> turns speculative decoding off for this request. The reply is the same; only speed changes</td>
+</tr>
+<tr>
+<td><code>skip_special_tokens</code></td>
+<td>boolean</td>
+<td><code>true</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>return_token_ids</code></td>
+<td>boolean</td>
+<td><code>false</code></td>
+<td>Adds the generated token ids to the reply (<code>choices[0].token_ids</code>, or per stream chunk)</td>
+</tr>
+<tr>
+<td><code>response_format</code></td>
+<td>object</td>
+<td>text</td>
+<td><code>{"type": "text"}</code>, <code>{"type": "json_object"}</code> or <code>{"type": "json_schema", "json_schema": {...}}</code>; see "Structured output"</td>
+</tr>
+<tr>
+<td><code>n</code></td>
+<td>integer</td>
+<td>1</td>
+<td>Only 1</td>
+</tr>
+<tr>
+<td><code>presence_penalty</code>, <code>frequency_penalty</code></td>
+<td>number</td>
+<td>0</td>
+<td>-2 to 2, as in vLLM; counts generated tokens (thinking included). See "Sampling penalties"</td>
+</tr>
+<tr>
+<td><code>repetition_penalty</code></td>
+<td>number</td>
+<td>1</td>
+<td>Above 0, up to 2, as in vLLM; counts prompt and generated tokens</td>
+</tr>
+<tr>
+<td><code>logit_bias</code></td>
+<td>object</td>
+<td>none</td>
+<td>Token id strings to numbers from -100 to 100</td>
+</tr>
+<tr>
+<td><code>logprobs</code>, <code>top_logprobs</code>, <code>prompt_logprobs</code></td>
+<td></td>
+<td></td>
+<td><code>logprobs</code> accepts only <code>false</code>; <code>top_logprobs</code> and <code>prompt_logprobs</code> accept only <code>0</code> (<code>false</code> is refused with <code>&lt;field&gt; must be an integer from 0 to 20</code>); see "Refused fields"</td>
+</tr>
+<tr>
+<td><code>user</code>, <code>service_tier</code></td>
+<td>string</td>
+<td></td>
+<td>Accepted and ignored</td>
+</tr>
+<tr>
+<td><code>metadata</code></td>
+<td>object</td>
+<td></td>
+<td>Accepted and ignored</td>
+</tr>
+<tr>
+<td><code>store</code></td>
+<td>boolean</td>
+<td></td>
+<td>Accepted and ignored</td>
+</tr>
+</tbody>
+</table>
+<p>Boolean fields must be JSON booleans: a string or a number is refused with <code>&lt;field&gt; must be a boolean</code>.</p>
+<h2 id="refused-fields">Refused fields<a class="headerlink" href="#refused-fields" title="Permanent link">&para;</a></h2>
+<p>These are refused with <code>400</code>. Most name the field in <code>error.param</code>; the refusals of <code>n</code>, of a penalty by a runtime that cannot apply it, of a <code>logit_bias</code> id outside the vocabulary, and audio or video parts set no <code>param</code>. The message is quoted.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Message</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>n</code> above 1</td>
+<td><code>n &gt; 1 is not supported by this server</code></td>
+</tr>
+<tr>
+<td><code>n</code> not 1 otherwise</td>
+<td><code>n must be 1 (this server answers one choice per request)</code></td>
+</tr>
+<tr>
+<td>a penalty out of range</td>
+<td><code>&lt;field&gt; must be from -2 to 2</code> (<code>repetition_penalty</code>: <code>must be above 0 and at most 2</code>; <code>logit_bias</code>: <code>must be from -100 to 100</code>)</td>
+</tr>
+<tr>
+<td>a non-neutral penalty on a runtime without the full-row readback</td>
+<td><code>&lt;field&gt; is not supported by this runtime yet: ...</code></td>
+</tr>
+<tr>
+<td><code>response_format</code> of another type, or a schema that cannot be compiled</td>
+<td><code>response_format type "..." is not supported; use text, json_object or json_schema</code>, or the schema's own problem</td>
+</tr>
+<tr>
+<td><code>tool_choice</code> <code>"required"</code> or a function, from Inkling-2</td>
+<td><code>tool_choice required or a named function is not supported for this model's tool-call syntax</code></td>
+</tr>
+<tr>
+<td><code>logprobs</code>, <code>top_logprobs</code>, <code>prompt_logprobs</code> above 0</td>
+<td><code>logprobs/prompt_logprobs are served by /v1/completions (a teacher-forced prompt readout), not by chat completions</code></td>
+</tr>
+<tr>
+<td><code>functions</code>, <code>function_call</code>, <code>echo</code>, <code>suffix</code>, <code>best_of</code>, <code>verbosity</code>, <code>audio</code>, <code>modalities</code>, <code>prediction</code>, <code>grammar</code>, <code>guided_json</code>, <code>guided_regex</code></td>
+<td><code>&lt;field&gt; is not supported by this server</code></td>
+</tr>
+<tr>
+<td><code>prompt</code></td>
+<td><code>prompt is not supported by the chat endpoint; use messages</code></td>
+</tr>
+<tr>
+<td>An empty <code>messages</code> list</td>
+<td><code>messages must contain at least one message</code></td>
+</tr>
+<tr>
+<td>Audio or video content parts</td>
+<td><code>messages[i].content[j]: `&lt;type&gt;` input is not supported by this server; send text and images only</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="structured-output">Structured output<a class="headerlink" href="#structured-output" title="Permanent link">&para;</a></h2>
+<p><code>response_format</code> <code>{"type": "json_object"}</code> or <code>{"type": "json_schema", "json_schema": {"name", "schema", "description"?,
+"strict"?}}</code> makes the reply's content a JSON value the schema accepts. Every schema is enforced in full whatever
+<code>strict</code> says, token by token in the engine, and every value is the model's own: each token is the one it picks among all
+the tokens the schema allows. Speculative decoding and the prefix cache stay on, and the reply is the same with
+<code>"draft": false</code> or <code>"prefix_cache": false</code>. A reply that starts in a reasoning block is free until the reasoning closes,
+then constrained.</p>
+<p>The server also tells the model about your schema, so you need not repeat it in your messages. It adds a line to the end
+of the conversation: <code>Reply only with JSON that fits this schema:</code> and the schema (with its <code>description</code>, when you send
+one). The line counts as prompt tokens. NemoChonk gets the schema in its own prompt format instead. <code>json_object</code> adds
+nothing, so say in your message which fields you want.</p>
+<p><code>max_tokens</code> can still cut the value short (<code>finish_reason</code> <code>length</code>). Structured output together with <code>tools</code> is refused
+unless <code>tool_choice</code> is <code>"none"</code>. <code>GET /v1/models</code> lists the served types in <code>response_format</code>. Full rules:
+<code>docs/REQUEST_CONTRACT.md</code>, "Strict fields".</p>
+<h2 id="sampling">Sampling<a class="headerlink" href="#sampling" title="Permanent link">&para;</a></h2>
+<p>If a request leaves a sampling field out, the server fills it in this order:</p>
+<ol>
+<li>The profile's defaults for the reply's mode, from the model card (thinking on, or thinking off), where the profile has
+   them. A Qwen4 or Qwen3.8 profile, for example, serves a thinking-off reply with <code>temperature</code> 0.7, <code>top_p</code> 0.80 and
+   <code>presence_penalty</code> 1.5, as their cards recommend.</li>
+<li>The model's <code>generation_config.json</code>.</li>
+<li>The built-in values: <code>temperature</code> 1.0, <code>top_p</code> 0.95, <code>top_k</code> 20, <code>min_p</code> 0, and no penalty.</li>
+</ol>
+<p>A value you send always wins, 0 included. Plain completions (<code>/v1/completions</code>) take no mode defaults. <code>GET /v1/models</code>
+shows what applies in <code>sampling_defaults</code> (<code>thinking</code>, <code>non_thinking</code>, <code>completions</code>, and the card it comes from).</p>
+<p><code>top_k</code> must be <code>-1</code>, <code>0</code> or a positive integer. <code>0</code> and <code>-1</code> mean "no cutoff", which the server serves as 56
+candidates; any value above 56 is served as 56. Other negative values are refused with 400 and <code>param</code> <code>top_k</code>. <code>top_p</code>
+and <code>min_p</code> apply within those candidates. The cap exists because the engine samples each token from its 64 most likely
+candidates; an exact larger cutoff would need the whole vocabulary row on every step.</p>
+<p><code>"uncapped_top_k": true</code> asks for no <code>top_k</code> cutoff, exactly: each token is sampled as if the whole vocabulary were the
+candidates. Send it with <code>top_k</code> left out, <code>0</code> or <code>-1</code> (a positive <code>top_k</code> beside it is refused with 400 and <code>param</code>
+<code>uncapped_top_k</code>). With <code>min_p</code> set, most tokens come from the 64 candidates and only rows whose <code>min_p</code> floor admits more
+than 64 tokens read the whole row; with neither <code>min_p</code> nor <code>top_p</code>, every token reads the whole row, which is slower (see
+<code>docs/REQUEST_CONTRACT.md</code>, "No top_k cutoff", for the measured cost). <code>top_p</code> is applied to the whole vocabulary only on
+rows that read it; on the others it applies within the 56 candidates as without the field, and with <code>top_p</code> but no <code>min_p</code>
+the field changes nothing. At <code>temperature</code> 0 it changes nothing. With <code>response_format</code> it is ignored for now. A runtime
+that cannot read a whole row back refuses it; <code>/v1/models</code> lists <code>uncapped_top_k</code> in <code>sampling</code> where it is served.</p>
+<p>For greedy, repeatable output send <code>"temperature": 0</code>.</p>
+<h3 id="sampling-penalties">Sampling penalties<a class="headerlink" href="#sampling-penalties" title="Permanent link">&para;</a></h3>
+<p><code>presence_penalty</code>, <code>frequency_penalty</code>, <code>repetition_penalty</code> and <code>logit_bias</code> work as in vLLM. Presence and frequency
+count the tokens of the reply, its thinking included (not a prefilled assistant message, which is part of the prompt);
+the repetition penalty also counts the prompt. Negative presence or frequency, a repetition penalty below 1 and positive
+biases (which raise tokens) are accepted; they read the model's whole logits row for every token, so they cost a little
+speed. They also work together with <code>response_format</code>. Use the model card's values. <code>GET /v1/models</code> lists the penalty
+fields in <code>sampling</code> when the runtime applies them. The reply is exactly the one a sampler over
+the whole vocabulary would give, with or without speculative decoding. A runtime that cannot yet apply them exactly
+refuses them with <code>400</code>, naming the field; values of 0, 0 and 1 are always accepted. Full rules:
+<code>docs/REQUEST_CONTRACT.md</code>, "Sampling penalties".</p>
+<h2 id="seeds-and-repeatable-output">Seeds and repeatable output<a class="headerlink" href="#seeds-and-repeatable-output" title="Permanent link">&para;</a></h2>
+<p>Identical requests give identical replies, even at a non-zero temperature, unless they carry different seeds. With no
+<code>seed</code>, the server derives the seed from the prompt (the conversation as rendered into tokens), so the same conversation
+returns the same text every time. A <code>seed</code> you send is used as given (its low 63 bits). To get varied replies, send a
+different integer <code>seed</code> with each request. To reproduce a reply, send its seed again.</p>
+<p>Speculative decoding, the prefix cache and other requests running at the same time do not change a reply.</p>
+<h2 id="the-reply">The reply<a class="headerlink" href="#the-reply" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span><span class="w"> </span><span class="nt">"object"</span><span class="p">:</span><span class="w"> </span><span class="s2">"chat.completion"</span><span class="p">,</span><span class="w"> </span><span class="nt">"created"</span><span class="p">:</span><span class="w"> </span><span class="mi">1764460800</span><span class="p">,</span><span class="w"> </span><span class="nt">"model"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;id&gt;"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"system_fingerprint"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"choices"</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">"index"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"finish_reason"</span><span class="p">:</span><span class="w"> </span><span class="s2">"stop"</span><span class="p">,</span>
+<span class="w">               </span><span class="nt">"message"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"role"</span><span class="p">:</span><span class="w"> </span><span class="s2">"assistant"</span><span class="p">,</span><span class="w"> </span><span class="nt">"content"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span><span class="w"> </span><span class="nt">"reasoning_content"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">}}],</span>
+<span class="w">  </span><span class="nt">"usage"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"prompt_tokens"</span><span class="p">:</span><span class="w"> </span><span class="mi">20</span><span class="p">,</span><span class="w"> </span><span class="nt">"completion_tokens"</span><span class="p">:</span><span class="w"> </span><span class="mi">85</span><span class="p">,</span><span class="w"> </span><span class="nt">"total_tokens"</span><span class="p">:</span><span class="w"> </span><span class="mi">105</span><span class="p">,</span>
+<span class="w">            </span><span class="nt">"prompt_tokens_details"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"cached_tokens"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">},</span>
+<span class="w">            </span><span class="nt">"completion_tokens_details"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"reasoning_tokens"</span><span class="p">:</span><span class="w"> </span><span class="mi">60</span><span class="p">},</span>
+<span class="w">            </span><span class="nt">"spec"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"drafted"</span><span class="p">:</span><span class="w"> </span><span class="mi">120</span><span class="p">,</span><span class="w"> </span><span class="nt">"accepted"</span><span class="p">:</span><span class="w"> </span><span class="mi">70</span><span class="p">,</span><span class="w"> </span><span class="nt">"rounds"</span><span class="p">:</span><span class="w"> </span><span class="mi">30</span><span class="p">}},</span>
+<span class="w">  </span><span class="nt">"prompt_tokens_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">20</span>
+<span class="p">}</span>
+</code></pre></div>
+<p>The numbers above are an illustration of the shape, not a measurement.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>choices[0].message.content</code></td>
+<td>The answer. <code>null</code> when the reply is only tool calls</td>
+</tr>
+<tr>
+<td><code>choices[0].message.reasoning_content</code></td>
+<td>The thinking, when the model thought. The same text is also in <code>reasoning</code></td>
+</tr>
+<tr>
+<td><code>choices[0].message.tool_calls</code></td>
+<td>The tool calls, if any. See the tools page</td>
+</tr>
+<tr>
+<td><code>choices[0].finish_reason</code></td>
+<td><code>stop</code>: the model finished or hit a <code>stop</code> string. <code>length</code>: cut off by the token limit or the window, so the answer is incomplete. <code>tool_calls</code>: the reply ended after calling tools</td>
+</tr>
+<tr>
+<td><code>usage.prompt_tokens_details.cached_tokens</code></td>
+<td>Prompt tokens served from the prefix cache</td>
+</tr>
+<tr>
+<td><code>usage.completion_tokens_details.reasoning_tokens</code></td>
+<td>Completion tokens spent thinking</td>
+</tr>
+<tr>
+<td><code>usage.spec</code></td>
+<td>Speculative decoding counters: tokens drafted, drafted tokens accepted, and verify rounds. Zero when no drafting ran</td>
+</tr>
+<tr>
+<td><code>system_fingerprint</code></td>
+<td>The server build</td>
+</tr>
+</tbody>
+</table>
+<p>A thinking model can spend its whole budget thinking. If <code>content</code> is empty and <code>finish_reason</code> is <code>length</code>, raise
+<code>max_tokens</code> or lower the reasoning effort.</p>
+<h3 id="response-headers">Response headers<a class="headerlink" href="#response-headers" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Header</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>X-Request-Id</code></td>
+<td>On every response except a <code>401</code> or <code>403</code> from the API key or host check. Your own id, or one the server made</td>
+</tr>
+<tr>
+<td><code>X-Rexl3-Note</code></td>
+<td>When the server did something the request did not ask for and you should know, for example <code>enable_thinking: false</code> sent to a model that cannot turn thinking off</td>
+</tr>
+</tbody>
+</table>
+<p><code>X-Rexl3-Backend</code> is not sent by <code>rexl3-serve</code>. It is set by the separate request router, which is not part of a
+release bundle.</p>
+<h2 id="streaming">Streaming<a class="headerlink" href="#streaming" title="Permanent link">&para;</a></h2>
+<p>With <code>"stream": true</code> the reply is server-sent events. Each <code>data:</code> line holds one JSON chunk with <code>"object":
+"chat.completion.chunk"</code>:</p>
+<ol>
+<li>A first chunk with <code>delta: {"role": "assistant", "content": ""}</code>.</li>
+<li>Chunks with <code>delta.reasoning_content</code> (also as <code>delta.reasoning</code>) for the thinking, <code>delta.content</code> for the answer,
+   and <code>delta.tool_calls</code> for each complete tool call.</li>
+<li>A chunk with an empty <code>delta</code> and the <code>finish_reason</code>.</li>
+<li>With <code>stream_options.include_usage</code>, a chunk with empty <code>choices</code> and the <code>usage</code> object.</li>
+<li><code>data: [DONE]</code>.</li>
+</ol>
+<p>While it has nothing to send, the server sends an SSE comment (<code>: keep-alive</code>) every 15 seconds.</p>
+<p>A stream that fails part way ends with one error event, in the error shape below, and closes without <code>[DONE]</code>. Treat a
+stream that ends without <code>[DONE]</code> as incomplete.</p>
+<p>A streaming client that reads nothing for 30 seconds (the server's <code>--write-stall</code>) is cut off and its request is
+cancelled.</p>
+<h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">&para;</a></h2>
+<p>Errors use the shape and status codes on the errors and limits page. The ones a chat request meets most often:</p>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>400</code> <code>context_length_exceeded</code></td>
+<td>The prompt does not fit the window. The message begins <code>This model's maximum context length is &lt;N&gt; tokens.</code> The request is not truncated</td>
+</tr>
+<tr>
+<td><code>400</code></td>
+<td>A refused or malformed field (above)</td>
+</tr>
+<tr>
+<td><code>429</code></td>
+<td>The queue is full. Retry after <code>Retry-After</code></td>
+</tr>
+<tr>
+<td><code>503</code></td>
+<td>The server is loading, shutting down, or the request waited too long for a slot</td>
+</tr>
+<tr>
+<td><code>504</code></td>
+<td>The request passed its end-to-end deadline</td>
+</tr>
+</tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../" class="md-footer__link md-footer__link--prev" aria-label="Previous: API reference">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                API reference
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../errors-and-limits/" class="md-footer__link md-footer__link--next" aria-label="Next: Errors and limits">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Errors and limits
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../../..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

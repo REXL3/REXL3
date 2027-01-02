@@ -1,0 +1,2394 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.">
+      
+      
+      
+        <link rel="canonical" href="https://rexl3.github.io/REXL3/v0.1.7/user/known-issues/">
+      
+      
+        <link rel="prev" href="../install/">
+      
+      
+        <link rel="next" href="../launcher/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+    
+    
+      
+        <title>Known issues - REXL3</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#known-issues" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="REXL3" class="md-header__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            REXL3
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Known issues
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="REXL3" class="md-nav__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    REXL3
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    REXL3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenAPI document
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/metrics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Models and profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/cluster-transport/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cluster transport
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/licence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Licence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/memory-planning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory planning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/model-families/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model families
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/quantizer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The quantizer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reading-a-receipt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reading a receipt
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Releases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reproducible-builds/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reproducible builds
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/speculation-and-exactness/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculation and exactness
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../choosing-a-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choosing a model and profile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../for-agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    For agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install and doctor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#how-to-read-an-entry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How to read an entry
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-issues-by-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known issues by model
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Known issues by model">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#issues-that-affect-several-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Issues that affect several models
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deepseek-v41-flash-1017-tp2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        DeepSeek-V4.1-Flash-1017 (TP2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#glm-53-flash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GLM-5.3-Flash
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inkling-2-mini" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inkling-2-Mini
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#lfm3-17b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LFM3-1.7B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#lfm3-vl-2b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LFM3-VL-2B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#ling-31-flash-1019" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ling-3.1-Flash-1019
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minicpm-v-47-35b-a3b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MiniCPM-V-4.7-35B-A3B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minicpm5-15b-a25b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MiniCPM5-15B-A2.5B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nemochonk-nano-95b-a7b-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NemoChonk-Nano-95B-A7B-Preview
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nemotron-35-super-vl" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Nemotron-3.5-Super-VL
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen38-27b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Qwen3.8-27B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen38-flash-next" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Qwen3.8-Flash-Next
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen4-35b-a3b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Qwen4-35B-A3B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#red-snow-53-flash-tp2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RED-SNOW-5.3-Flash (TP2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#models-whose-runtime-file-has-no-known-issues-list" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Models whose runtime file has no known-issues list
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../launcher/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quantize-to-serve/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantize a checkpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Securing the endpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../single-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Single-node setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../two-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrading
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_14" >
+        
+          
+          <label class="md-nav__link" for="__nav_4_14" id="__nav_4_14_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Api
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_14_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4_14">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Api
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/chat-completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/errors-and-limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors and limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/other-endpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other endpoints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/thinking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Thinking and effort
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/vision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Images
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#how-to-read-an-entry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How to read an entry
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-issues-by-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known issues by model
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Known issues by model">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#issues-that-affect-several-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Issues that affect several models
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deepseek-v41-flash-1017-tp2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        DeepSeek-V4.1-Flash-1017 (TP2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#glm-53-flash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GLM-5.3-Flash
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inkling-2-mini" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inkling-2-Mini
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#lfm3-17b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LFM3-1.7B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#lfm3-vl-2b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LFM3-VL-2B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#ling-31-flash-1019" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ling-3.1-Flash-1019
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minicpm-v-47-35b-a3b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MiniCPM-V-4.7-35B-A3B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#minicpm5-15b-a25b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        MiniCPM5-15B-A2.5B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nemochonk-nano-95b-a7b-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NemoChonk-Nano-95B-A7B-Preview
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#nemotron-35-super-vl" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Nemotron-3.5-Super-VL
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen38-27b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Qwen3.8-27B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen38-flash-next" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Qwen3.8-Flash-Next
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#qwen4-35b-a3b" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Qwen4-35B-A3B
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#red-snow-53-flash-tp2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RED-SNOW-5.3-Flash (TP2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#models-whose-runtime-file-has-no-known-issues-list" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Models whose runtime file has no known-issues list
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="known-issues">Known issues<a class="headerlink" href="#known-issues" title="Permanent link">&para;</a></h1>
+<p>This page lists the known issues of each model, with who is affected and what to do. Read it before you report a
+problem: if your problem is here, the "What to do" line is the current advice.</p>
+<ul>
+<li>The sections below are generated by <code>tools/gen_known_issues.py</code> from each model's <code>KNOWN_ISSUES.md</code> (the file in
+  its bundle, which also holds the model's configuration record and measurements). Each entry describes the bundle as
+  it is published, with the engine build that bundle pins. The sections are regenerated at each release cut
+  (<code>tools/gen_known_issues.py --check</code> says whether they are current); do not edit them by hand.</li>
+<li>Each release's notes add a summary of its known issues, and the issues that apply to that release only.</li>
+<li>An issue number links to its public issue, where one exists.</li>
+</ul>
+<h2 id="how-to-read-an-entry">How to read an entry<a class="headerlink" href="#how-to-read-an-entry" title="Permanent link">&para;</a></h2>
+<p>Each entry starts with what happens, in bold. The text after it says who is affected and, where there is something you
+can do, starts that advice with "What to do". An entry that affects several models is listed once, at the top, with every
+model it affects.</p>
+<h2 id="known-issues-by-model">Known issues by model<a class="headerlink" href="#known-issues-by-model" title="Permanent link">&para;</a></h2>
+<!-- BEGIN GENERATED: known-issues -->
+
+<h3 id="issues-that-affect-several-models">Issues that affect several models<a class="headerlink" href="#issues-that-affect-several-models" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>NVIDIA driver: the 580 branch at build 580.142 or later; builds after 580.178.04 are accepted but not yet qualified.</strong></li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), GLM-5.3-Flash, GLM-5.3-Flash (TP2), RED-SNOW-5.3-Flash (TP2), Inkling-2-Mini, Ling-3.1-Flash-1019, MiniCPM-V-4.7-35B-A3B, Nemotron-3.5-Super-VL, Qwen3.8-27B, Qwen3.8-Flash-Next.</li>
+<li>
+<p>What to do: stay on the 580 branch at 580.142 or later; if the package is unavailable, install any 580 build at or above 580.142 with the host package manager (both packages at the same build), reboot and rerun <code>./launch.sh doctor</code>.</p>
+</li>
+<li>
+<p><strong>NCCL (<code>libnccl2</code>): version 2 at 2.30.7 or later, the same on both hosts.</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), GLM-5.3-Flash (TP2), RED-SNOW-5.3-Flash (TP2).</li>
+<li>
+<p>What to do: upgrade both hosts together, or hold the package on both.</p>
+</li>
+<li>
+<p><strong>A pending restart no longer stops the launcher.</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), GLM-5.3-Flash, GLM-5.3-Flash (TP2), RED-SNOW-5.3-Flash (TP2), Inkling-2-Mini, Ling-3.1-Flash-1019, MiniCPM-V-4.7-35B-A3B, Nemotron-3.5-Super-VL, Qwen3.8-27B, Qwen3.8-Flash-Next.</li>
+<li>
+<p>What to do: restart the host, then rerun <code>./launch.sh doctor</code>.</p>
+</li>
+<li>
+<p><strong>With the engine of v0.1.3 and earlier, the HTTP endpoint is on the network and has no authentication.</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), GLM-5.3-Flash (TP2), RED-SNOW-5.3-Flash (TP2).</li>
+<li>
+<p>What to do: on v0.1.3 and earlier, run it only on a private, trusted network, or behind a firewall or an SSH tunnel; from v0.1.4, name a key file in the site file (<code>api_key_file</code> and <code>nodes.leader.api_key_file</code>; see the upgrading page).</p>
+</li>
+<li>
+<p><strong>In v0.1.6, a request with a sampling penalty can stop both nodes (fixed in v0.1.7).</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), DeepSeek-V4.1-Flash-1214 2.84bpw (TP2).</li>
+<li>
+<p>What to do: update; on v0.1.6, leave these fields out.</p>
+</li>
+<li>
+<p><strong>Up to v0.1.6, a reply can end in wrong words when the direct link between the nodes fails (fixed in v0.1.7).</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), DeepSeek-V4.1-Flash-1214 2.84bpw (TP2), GLM-5.3-Flash (TP2), RED-SNOW-5.3-Flash (TP2).</li>
+<li>
+<p>What to do: update; on an older version, throw away a reply that ended in a server error.</p>
+</li>
+<li>
+<p><strong>Images are refused.</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), Qwen3.8-Flash-Next.</li>
+<li>DeepSeek-V4.1-Flash-1017 (TP2): The profile runs <code>--no-vision</code>, declared off in its recipe, because this quantized pack answers a solid-colour probe wrongly (see the introduction in the model's <code>KNOWN_ISSUES.md</code>). There is no workaround in this runtime.</li>
+<li>
+<p>Qwen3.8-Flash-Next: The pack was made without the model's vision tower; the profile runs <code>--no-vision</code> and declares vision off for that reason (see "Vision" in the model's <code>KNOWN_ISSUES.md</code>). There is no workaround in this runtime.</p>
+</li>
+<li>
+<p><strong>A <code>prompt_logprobs</code> request needs about half a MiB of memory for each prompt token (fixed in v0.1.7).</strong></p>
+</li>
+<li>Affects: DeepSeek-V4.1-Flash-1017 (TP2), LFM3-1.7B, LFM3-VL-2B.</li>
+<li>
+<p>What to do: keep such prompts below 4,000 tokens, or update.</p>
+</li>
+<li>
+<p><strong>Thinking cannot be turned off.</strong></p>
+</li>
+<li>Affects: GLM-5.3-Flash, GLM-5.3-Flash (TP2).</li>
+<li>
+<p>What to do: allow for the reasoning in <code>max_tokens</code>, or lower it with <code>chat_template_kwargs: {"reasoning_effort": "low"}</code>.</p>
+</li>
+<li>
+<p><strong>Before v0.1.7, a request with <code>response_format</code> was answered without reasoning (fixed in v0.1.7).</strong></p>
+</li>
+<li>Affects: Inkling-2-Mini, NemoChonk-Nano-95B-A7B-Preview.</li>
+<li>
+<p>What to do: update, and allow for the reasoning in <code>max_tokens</code> (a lower <code>reasoning_effort</code> keeps it shorter); a reply cut inside its reasoning has no JSON and ends with <code>finish_reason</code> <code>length</code>.</p>
+</li>
+<li>
+<p><strong>At most two prompts stay in the prefix cache.</strong></p>
+</li>
+<li>Affects: LFM3-1.7B, LFM3-VL-2B.</li>
+<li>
+<p>What to do: update.</p>
+</li>
+<li>
+<p><strong>A reply that names no <code>max_tokens</code> can run to the end of the window.</strong></p>
+</li>
+<li>Affects: LFM3-1.7B, LFM3-VL-2B.</li>
+<li>
+<p>What to do: send <code>max_tokens</code>, with room for the reasoning.</p>
+</li>
+<li>
+<p><strong>An existing local copy of the packs cannot be used.</strong></p>
+</li>
+<li>Affects: LFM3-1.7B, LFM3-VL-2B, MiniCPM-V-4.7-35B-A3B, MiniCPM5-15B-A2.5B, Qwen3.8-27B.</li>
+<li>
+<p>What to do: let the launcher download both.</p>
+</li>
+<li>
+<p><strong>Before v0.1.7, a request that named no thinking setting did not think (fixed in v0.1.7).</strong></p>
+</li>
+<li>Affects: Nemotron-3.5-Super-VL, Qwen3.8-Flash-Next.</li>
+<li>What to do: raise <code>max_tokens</code>, name a lower effort (<code>"reasoning_effort": "low"</code>), or turn thinking off with <code>"reasoning_effort": "none"</code> or <code>{"chat_template_kwargs": {"enable_thinking": false}}</code>. On an older version, send <code>{"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}}</code> to think.</li>
+</ul>
+<h3 id="deepseek-v41-flash-1017-tp2">DeepSeek-V4.1-Flash-1017 (TP2)<a class="headerlink" href="#deepseek-v41-flash-1017-tp2" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>At temperature 0 the model can repeat a phrase until <code>max_tokens</code>.</strong> What to do: keep the sampling defaults for long reasoning and set <code>max_tokens</code> (see "Greedy decoding can loop" in the model's <code>KNOWN_ISSUES.md</code>).</li>
+<li><strong><code>--kv-dtype int8</code> is not implemented on DeepSeek-V4.1.</strong> Off-profile: this model implements <code>q4</code> and <code>fp16</code> caches only. On v0.1.3 and earlier, <code>int8</code> fell through silently to <code>q4</code>; from v0.1.4 onward it is refused by name at boot (see "DeepSeek-V4.1 KV formats" in the model's <code>KNOWN_ISSUES.md</code>). What to do: keep the profile's <code>q4</code>.</li>
+</ul>
+<h3 id="glm-53-flash">GLM-5.3-Flash<a class="headerlink" href="#glm-53-flash" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>The prompt cache remembers a limited amount of conversation.</strong> It holds as much text as the KV pool, two windows, and a conversation can be taken up again only at one of its saved states (see "Memory"). Who is affected: a user, or a group of users, with more long conversations than that. The ones used least recently are read again from the start. Replies are the same either way, only slower to begin. What to do: nothing. The default choice remembers more than the 2.48 choice.</li>
+<li><strong>The opt-in choice <code>glm53-flash-2.48-dflash-single</code> leaves little memory free.</strong> Its pack and its draft model take 101.6 GiB, 9.8 GiB more than the default choice's pack. What to do: start it on a host with nothing else running, or use the default choice <code>glm53-flash-single</code>.</li>
+</ul>
+<h3 id="inkling-2-mini">Inkling-2-Mini<a class="headerlink" href="#inkling-2-mini" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>A 24 GiB card cannot hold the default choice; it has its own.</strong> Two 262,144-token snapshots are about 19 GiB beside 8.16 GiB of K+V and 14 GiB of weights, and until the planner read "memory left" from the host's <code>MemAvailable</code> alone, which on a discrete card is not the device's, such a host was refused ("KV pool too small") or failed its arena allocation; the 8 GiB prefix margin, sized for a 128 GiB node, then left the cache off at every window. The family now plans from the smaller of the host's and the card's figures with the floor of its device class, and <code>REXL3_INKLING2_PREFIX_MARGIN_GIB</code> lets a profile name a measured margin. Who is affected: 24 GiB hosts only. What to do: use the SM86 choice (65,536 window, 1 GiB margin: two 16,384-token snapshots on a bare card, measured 2026-11-23 on one RTX 3090 on the lane's engine before the DFlash2 commits; two 4,096-token ones on the engine as it now stands, measured 2026-11-25); the default choice keeps the GB10 values.</li>
+<li><strong>The pack repository is public</strong> (an anonymous fetch of every file succeeds; checked 2026-11-23). <code>./launch.sh setup</code> and <code>start</code> still read <code>HF_TOKEN</code> when it is set and never take it from a file or an argument, so a later re-privatisation would need nothing more than the token in the environment.</li>
+<li><strong>Small text in images cannot be read.</strong> What happens: the server shrinks every image to at most 256 cells of 40 x 40 pixels (<code>--max-image-tokens</code>; 640 x 640 for a square one) and does not refuse a large one. A 1920 x 1080 screenshot is read at 640 x 360, a 4032 x 3024 photo at 640 x 480. Who is affected: anyone who sends screenshots, scans or photos with small text; the model may state values it could not read. What to do: crop the image to the part that matters, or use a model that keeps more of it, such as Qwen4-35B-A3B or GLM-5.3-Flash. A change is planned for the release after v0.1.7.</li>
+<li><strong>Images are partial.</strong> What happens: an image is served through the pack's BF16 vision tower, but two ingress steps differ from the Hugging Face reference processor (<code>Inkling2ImageProcessor</code>). (1) Size: the server resizes every image (bicubic) to the grid of 40-pixel cells closest to its aspect with the most cells within the image-token budget (<code>--max-image-tokens</code>), as <code>vision.py</code>'s <code>image_patches</code> does; the reference does not resize, it pads the image with -1 to whole 40-pixel cells (<code>ceil(H/40) x ceil(W/40)</code> image tokens). The two give a different token count and different features for almost every image. (2) Transparency: the server drops the alpha channel; the reference composites it over an 8-pixel 204/153 checkerboard. What is matched: the cell size (40 px, 2 x 2 native 20 px patches a token), the normalisation (mean = std = 0.5), the patch order, the class token, the position-grid interpolation and the tower's 23 blocks as <code>vision.py</code> writes them. What was measured: functional probes only, no tower-level comparison with the reference and no image benchmark. The GB10 baseline gate's image cases pass (red, green and blue, and an image-driven tool call); a reviewer's probes on one GB10 (2026-12-02) answered the dominant colour (red) and the shape (a circle) correctly, and a count of three squares had no answer within 2,048 tokens (still reasoning). Who is affected: anyone sending images, above all large or non-square ones and images with transparency. What to do: treat image answers as unqualified; the reference-matching ingress (pad without resize, the checkerboard composite) is a follow-up.</li>
+<li><strong>The image reply budget.</strong> The model reasons before it describes an image; with a 96-token budget the local image probe ended in reasoning (<code>finish_reason: length</code>). The vision gate's image cases carry their own budget; a client should give image turns at least the smoke budget.</li>
+<li><strong>Greedy reasoning loops on constraint-heavy prompts.</strong> On 10 of the kit's 40 IFEval prompts (no commas, lowercase, quoted words) the stock engine at temperature 0 stays inside <code>reasoning_content</code> repeating one phrase until the 16,384-token cap (<code>"ROCKET" no. "ROCKET" no. ...</code>, <code>Need avoid commas in "1187" no comma.</code>) and returns no answer, where the private research build's greedy trajectories on the same rows finished (IFEval 61,901 completion tokens for 40 rows; here 188,554, 163,840 of them the ten loops). It is not a fidelity gradient (this engine's KL is the lower of the two) and the effort is the same (<code>level=high effort_value=0.9 source=template</code>); greedy loops are trajectory events, and this pack at 4.23 bpw is prone to them under the stock engine's arithmetic. Who is affected: greedy, long-form, constraint-heavy requests. What to do: nothing in the greedy protocol hides it; a repetition penalty or a loop guard would change what is measured and is the owner's call (the server applies <code>repetition_penalty</code>, <code>presence_penalty</code> and <code>frequency_penalty</code> exactly on this runtime, listed in <code>GET /v1/models</code> <code>sampling</code>; the profile sets no penalty default, so a client that wants one sends it).</li>
+<li><strong>The engine's prompt arithmetic changed on the lane's DFlash2 commits, and the pack's fidelity row moved with it.</strong> What happens: on the same 191 held-out positions the engine now reads mean KL 0.01497 nats against the BF16 oracle (p50 0.00974, p95 0.04137, max 0.20937 at position 78; 5 of 191 over 0.05, 1 over 0.10), cosine 0.99710, top-1 0.9372, NLL 0.00847 behind its reference, where the lane's previous engine read 0.01369 (p50 0.01038, p95 0.04347, max 0.08598 at position 157; 6 over 0.05, none over 0.10), cosine 0.99727, the same top-1, NLL 0.00182 ahead. Top-1 agreement is unchanged and the median is tighter; one position widens the mean. Seeded replies move with it: 15 of 32 prompts answer differently, on the serial arm and on a drafted arm alike, and a drafted reply still equals the serial one token for token. Who is affected: anyone comparing a quality figure or a replies baseline recorded before these commits with one recorded after. What to do: compare like with like; the baseline shipped for the replies check is the current engine's. The cause is the flash attention for prompt rows (a decode row and a one-token prompt row agree to the formula's tolerance, no longer bit for bit); position 78 is an open diagnosis.</li>
+<li><strong>The engine's default prompt-pass size does not fit a 24 GiB card; both SM86 choices pass 512 rows.</strong> What happens: with the engine's default (4,096 rows) the server stops after the weights load, <code>cudaErrorMemoryAllocation</code>; with 512 rows it boots with 4.1 GiB free (3.5 with the DFlash2 draft), with 1,024 rows 2.9 GiB free (2.2 with the draft), and 2,048 rows with the draft do not allocate. Who is affected: every 24 GiB card on this engine that starts the server without <code>--prefill-chunk</code>. What to do: start it through the profile, which carries the 512.</li>
+<li><strong>On a 24 GiB card the prefix cache reaches 4,096 tokens on the engine as it now stands, for both SM86 choices; with the DFlash2 draft loaded, 1,024 rows leave no cache.</strong> What happens: a prefix snapshot copies the target's sliding-window KV ring whole, and the ring grew from 6 to 20 pages in the commit that ran prompt passes of up to 4,096 rows. On the DFlash2 line a snapshot is 1,027 MB: 839 MB that ring (forty passes, K and V, twenty pages each), 134 MB the full-attention pages for the cap, 52 MB the draft's context ring (<code>Draft::slot_ring_bytes</code>) and 2 MB of recurrent state; on the SM86 choice, whose sidecar lives in the pack, a snapshot is 1,034 MB with the sidecar's context KV (59 MB) in place of the draft's ring. Two of them are 2,054,848,512 bytes with the draft and 2,067,468,288 without, beside 3.5 GiB free at boot either way, under a 1 GiB margin. A snapshot grows with the cap only in its pages (134 MB a doubling): the 8,192-token plan would need 2.3 GB (2.32 with the draft, 2.37 without) against the 2.15 GB left. On the lane's engine before those commits the SM86 choice planned two 16,384-token snapshots (1,853,573,632 bytes). At <code>--prefill-chunk 1024</code> with the draft the plan is <code>entries=0</code> (no cache) at margins of 1, 0.5 and 0.25 GiB, and cold prefill is 23-30 % faster (a 32K prompt in 13.0 s against 16.9; 64K in 26.9 against 34.9). Who is affected: every 24 GiB card on this engine: a conversation's turns stop being cached past 4,096 tokens. What to do: both choices keep 512 rows and the cache. For a server used for one-shot long documents, 1,024 rows with the cache off is the faster line; nothing ships that choice yet.</li>
+<li><strong>Two family tests are sized for a GB10.</strong> What happens: <code>inkling2_loop_batch</code> (8 slots) and <code>inkling2_spec_cost</code> (a 262,144-token window and a 4,096-row scratch) run out of memory on a 24 GiB card. Who is affected: anyone running the family's tests on such a card. What to do: <code>REXL3_INKLING2_BATCH_TEST_SLOTS=5</code> and <code>REXL3_SPEC_COST_WINDOW=65536 REXL3_SPEC_COST_ROWS=16</code> run them there; the batched-decode contract passes at 5 slots (6 and 7 do not fit) and the cost table gives 115 cells. The defaults are unchanged.</li>
+<li><strong>The DFlash2 choice (<code>inkling2-mini-sm86-dflash-single-64k</code>, port 8963) is new and unqualified.</strong> What happens: it serves the published DFlash2 draft (<code>r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3</code> at its pinned revision, the lock's draft role) in place of the pack's own sidecar, served as a structural draft. On one RTX 3090, one request at a time, it reads 135.4-198.9 tok/s over the tool's five short prompt categories where the same engine reads 80.1-81.6 without a drafter, 95.0 on a 32K document (70.9) and 83.6 on a 64K one (63.3); the pack's sidecar on the same engine gives 102.1-165.3, 77.7 and 62.9. The draft's replies equal the serial arm's on 32 of 32 seeded prompts, on the gate's 24 sampled cases and over the full window. Task evals on this engine with the draft (the Q200 lane, effort high, an 8,192-token budget): GSM8K 79/80, HumanEval 39/40, IFEval 30/40 (7 cut), BFCL Hard20 5/20, hard reasoning captured and not graded. Who is affected: nobody until it is qualified; x86_64 has no qualification path in this framework, so these are the lane's own measurements (<code>docs/scorecards/inkling2-mini-sm86-dflash2-sage-4.23.json</code>). What to do: nothing; the figures are there for the day the path exists.</li>
+<li><strong>Port 8961</strong> is this runtime's default (8962 for the SM86 choice, 8963 for its DFlash2 choice); neither collides with the other entries' 8889, 8899, 8940, 8950, 8951, 8952 or 9100.</li>
+</ul>
+<h3 id="lfm3-17b">LFM3-1.7B<a class="headerlink" href="#lfm3-17b" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>A long text that repeats itself can trap the model.</strong> Where one passage comes back thousands of times, it may go on copying it until <code>max_tokens</code> is gone, with no answer. A larger <code>max_tokens</code> rarely helps. This is the model: the original weights, given the server's replies token by token, choose the same tokens but for near-ties. Measured with thinking on, greedy, three codes hidden in the text and asked for in a tool call:</li>
+<li><strong>Look-ups in a long text need thinking on and room for it.</strong> At the full window the same request was right in 8 of 12 tries with thinking off. With thinking on the replies took 776 to 3,727 tokens. What to do: leave thinking on and send <code>max_tokens</code> 4,096 or more.</li>
+<li><strong>Thinking off may leave reasoning in the answer.</strong> The model card says that turning it off "can be inconsistent, especially for reasoning-heavy tasks". Measured here: one reply of eight held a stray <code>&lt;/think&gt;</code>.</li>
+</ul>
+<h3 id="lfm3-vl-2b">LFM3-VL-2B<a class="headerlink" href="#lfm3-vl-2b" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Video is refused.</strong> The model takes video, but the engine does not encode it for this family. What to do: send frames as images. An image is limited to 4,096 tokens and a request to 4 images.</li>
+<li><strong>Thinking off is not qualified.</strong> The base card reports results for it, and the image prompts below were answered with it. Measured here: none of eight replies did.</li>
+</ul>
+<h3 id="ling-31-flash-1019">Ling-3.1-Flash-1019<a class="headerlink" href="#ling-31-flash-1019" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>A request that turns thinking off gets reasoning text and a stray <code>&lt;/think&gt;</code> in its answer.</strong> A request that names no thinking setting thinks (the profile passes <code>--default-reasoning-effort on</code>) and gets its reasoning back separately, so it is not affected. Who is affected: a request that sends <code>chat_template_kwargs.enable_thinking</code> false or <code>reasoning_effort</code> <code>off</code>. What to do: leave thinking on, or strip everything up to the last <code>&lt;/think&gt;</code> from the content (see "Thinking off" in the model's <code>KNOWN_ISSUES.md</code>).</li>
+<li><strong>On a host short of free memory, the server starts at a smaller window, or refuses below 131,072 tokens.</strong> The weights leave little room, and an idle GB10 is close to the line. When the 262,144-token window does not fit, <code>rexl3-serve</code> starts at the widest window that does (boot-to-fit) and logs <code>level=warn event=boot_window_fit</code> with the window requested and the window granted; <code>/v1/models</code> reports the granted window as <code>max_model_len</code>, and a longer request is refused with HTTP 400 <code>context_length_exceeded</code>. Below 131,072 tokens it refuses to start by name and exits with status 101. Under the launcher, <code>./launch.sh start</code> becomes ready at the smaller window and prints <code>BOOT_WINDOW_REDUCED</code> with the window requested, the window granted and the minimum; <code>status</code> and <code>diagnostics</code> report them as <code>boot_window_fit</code>. What to do: start on an idle host, and after a large job ends wait a minute or two (not seconds) for <code>MemAvailable</code> to recover; restart the server to get the full window back. "Memory at 262,144 tokens" in the model's <code>KNOWN_ISSUES.md</code> gives the <code>MemAvailable</code> the boot needs and the measurements.</li>
+<li><strong>Port 8889 is also the default port of the Qwen3.8-27B and MiniCPM-V-4.7 runtimes.</strong> What to do: run one of them at a time on a host, or set <code>http_port</code> in a site file.</li>
+</ul>
+<h3 id="minicpm-v-47-35b-a3b">MiniCPM-V-4.7-35B-A3B<a class="headerlink" href="#minicpm-v-47-35b-a3b" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Port 8889 is also the default port of the Qwen3.8-27B and Ling-3.1 runtimes.</strong> What to do: run one of them at a time on a host, or set <code>http_port</code> in a site file.</li>
+<li><strong>A request that names no thinking setting does not think</strong>, although the chat template would. What to do: to turn thinking on, send <code>chat_template_kwargs: {"enable_thinking": true}</code>.</li>
+</ul>
+<h3 id="minicpm5-15b-a25b">MiniCPM5-15B-A2.5B<a class="headerlink" href="#minicpm5-15b-a25b" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>With a long list to read, the model may go through it entry by entry while it thinks.</strong> Three codes had to be reported from a record of 8,192 to 131,072 tokens with a tool call, 39 requests, 2,048 reply tokens at most. 31 were right. Seven used up the 2,048 tokens on the thinking. With 32,768 reply tokens four of the seven were right, two were cut again, and one ran into the server's limit of 30 minutes a request. The last one wrote its call the way Python prints it, which the server reads now. What to do: turn thinking off for a plain look-up. The same 39 requests were then all right, with at most 219 reply tokens. A cap of 1,024 thinking tokens (<code>max_reasoning_tokens</code>) gave 34.</li>
+<li><strong>At temperature 0 long thinking can run in circles.</strong> In our quality suite 4 of 180 text answers thought until they were cut at 32,768 tokens. On an earlier build, whose prompts lacked the start token, it was 20, and 19 of those finished when asked again with the default sampling. What to do: do not send <code>temperature</code> 0 with thinking on.</li>
+<li><strong>In tasks of many tool calls the model often takes a wrong step.</strong> In the same suite 9 of the 20 multi-step tool tasks ended as asked. The calls themselves were read right; the model chose them wrong. What to do: check what an agent did with it.</li>
+<li><strong>A first prompt that fills the window takes minutes to read.</strong> Measured: the first token of 257,698 tokens comes after 216 s, of 130,234 tokens after 67 s. The next turn of the same conversation starts from the cache (0.2 s). What to do: give the client a timeout above 10 minutes for such a prompt, or stream the reply.</li>
+<li><strong>The window is half of the model's.</strong> The model takes 524,288 tokens. At that length a first prompt took 1,169 s in an earlier test, and four slots of it leave less memory for the cache. This entry offers 262,144.</li>
+<li><strong>Thinking off uses a presence penalty.</strong> The model card asks for <code>presence_penalty</code> 1.5 with thinking off, and a request that names no sampling values gets it. For code or structured text that must repeat itself, send <code>presence_penalty</code> 0.</li>
+</ul>
+<h3 id="nemochonk-nano-95b-a7b-preview">NemoChonk-Nano-95B-A7B-Preview<a class="headerlink" href="#nemochonk-nano-95b-a7b-preview" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Window: 262,144 first.</strong> The model's own window is 1,048,576 tokens. This first version serves 262,144; the kernels, cache sizing and memory plan are built for 1,048,576, and a later version of this entry raises the window on the same pack once the 1M exactness and memory runs are done. Who is affected: requests longer than 262,144 tokens are refused.</li>
+<li><strong>Images: PNG and JPEG as <code>data:</code> URIs, up to four a request.</strong> An image takes one token for each 28-pixel cell and one for each row of cells, at most 3,080 (1,540 x 1,540 pixels); a larger one is scaled down. <code>--max-image-tokens</code> lowers the limit. Tried on eight photographs and five drawn pictures (greedy, effort <code>low</code>): text, positions, colours and counts were read right, with one mistake (a STOP sign mounted upside down was called mirrored). No image benchmark has been run. <code>--no-vision</code> turns images off and gives back 3.4 GiB.</li>
+<li><strong>A follow-up about a picture can read it again.</strong> The prompt cache can keep a picture only when at least 32 tokens follow it in the prompt. After a shorter question the next turn reads the picture once more: about 1.6 s to the first token instead of 0.2 s for the largest picture. The replies are the same.</li>
+<li><strong>A long picture delays running replies.</strong> While the server reads a prompt with a 1,540 x 1,540 picture (3,099 tokens), a running reply pauses for up to 0.5 s at a time (0.75 s for the first picture after the start), as for a text prompt of that length.</li>
+<li><strong>Preview model.</strong> The source is a preview release. A final release could change weights or layout; it would be a new pack and a new version of this entry.</li>
+<li><strong>Model licence: Mistral 5 Ecosystem Open-Weight License.</strong> The pack keeps the source's licence (<code>LICENSE.md</code> unchanged in the pack); it does not become AGPL like the engine. Section 2 of that licence requires a separate commercial licence from Mistral before any use by a business that offers the model as a service to third parties (inference or post-training access with meaningful control over inputs or parameters), or whose group revenue exceeds 1 billion USD in any 12 months; internal evaluation and benchmarking are exempt (section 3). Who is affected: anyone serving this pack to others over an API. What to do: read the licence before serving.</li>
+<li><strong>Sampling defaults.</strong> The card recommends <code>temperature</code> 1.0, <code>top_p</code> 1.0, <code>min_p</code> 0.005 (one set for every reply mode). The source ships no <code>generation_config.json</code>; what a request without sampling fields gets is the pack's file: <code>{"eos_token_id": 2, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "top_k": 0}</code> (written for the pack from the card; eos is tekken's <code>&lt;/s&gt;</code>, which the engine uses for a tekken pack anyway). The reference's own README warns that a lower <code>top_p</code> raises the chance of endless replies.</li>
+<li><strong>In multi-step tool use the model often stops to ask before acting.</strong> On the BFCL v4 multi_turn_base structural-hard20 cases of the Q200 kit (rehearsal on a GB10, effort <code>high</code>, near-greedy, no system message, as the kit sends them) it completed 8 of 20. In 7 of the 12 misses it asked the user to confirm, or explained, instead of calling the tool, before irreversible-looking actions (placing an order, booking a flight, locking doors). The prompt it saw was checked token for token against the reference tokenizer (<code>mistral_common</code>, the pack's <code>tekken.json</code>: identical), no reply held a tool call the server failed to parse, and efforts <code>low</code> and <code>max</code> did not change these decisions, so this is how the model behaves, not a serving fault. The source card advises human review for high-impact actions and a clear system message. Measured mitigation, same cases and settings: with the one system message "You act on the user's behalf with the tools provided. Carry out each request directly; do not ask for confirmation or approval before acting." it completed 10 of 20 (3 misses fixed, 1 pass lost, 5 of the 7 confirmation stops remained). Who is affected: agents that expect the model to act without asking. What to do: give a system message that grants permission to act, and expect some confirmation turns anyway; the Q200 figure of record is the standard run without it.</li>
+<li><strong>Sampled replies use at most 56 candidates, so they differ from the card's settings at flat positions.</strong> The engine serves <code>top_k</code> 0 ("no cutoff") as 56 candidates (<code>TOP_K_CAP</code>, docs/REQUEST_CONTRACT.md). With the card's <code>top_p</code> 1.0 and <code>min_p</code> 0.005 the model's own candidate set is often larger. Measured on REXL3's teacher logits of the source (CPU, 2,591 trained positions of 8 held-out rows x 512 tokens): the card's <code>min_p</code> set has more than 56 tokens at 14.3 % of positions (median 7, p99 252); the total-variation distance between the card's distribution and the served one is 1.2 % on average, 22 % at the 99th percentile, above 1 % at 12.7 % of positions. Who is affected: sampled requests (temperature above 0); greedy replies and the exactness of drafted and cached replies are not. What to do: nothing in this version; how to lift the cap is an open engine decision.</li>
+</ul>
+<h3 id="nemotron-35-super-vl">Nemotron-3.5-Super-VL<a class="headerlink" href="#nemotron-35-super-vl" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Video input is not part of the release contract.</strong> The server accepts a list of video frames (containers such as mp4 are refused by name), but <code>capabilities.video</code> is <code>false</code> and the release checks cover only the refusal. What to do: treat video-frame input as untested.</li>
+</ul>
+<h3 id="qwen38-27b">Qwen3.8-27B<a class="headerlink" href="#qwen38-27b" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Port 8889 is also the default port of the MiniCPM-V-4.7 and Ling-3.1 runtimes.</strong> What to do: run one of them at a time on a host, or set <code>http_port</code> in a site file.</li>
+</ul>
+<h3 id="qwen38-flash-next">Qwen3.8-Flash-Next<a class="headerlink" href="#qwen38-flash-next" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>The default choice cannot use an existing local copy of the packs.</strong> It drafts with the lock's <code>draft</code> role, so it is served from the packs the launcher downloads (see "The two choices" in the model's <code>KNOWN_ISSUES.md</code>). The MTP choice accepts <code>--site model_dir</code>.</li>
+<li><strong>The MTP choice runs 2 slots, not 16.</strong> The in-pack MTP head drafts only while one sequence is active: with two or more concurrent requests, decoding continues without MTP drafts (the engine's copy drafter can still propose), so a 16-slot MTP line would lose most of its speculation under load. Who is affected: users of <code>qwen38-flash-next-single-262k-mtp</code> who send concurrent requests. What to do: for concurrent serving use the default DFlash2 choice, which drafts for every active sequence at 16 slots. The MTP choice returns to 16 slots once batched MTP drafting lands (gap X219).</li>
+<li><strong>Up to v0.1.6, new text is written about 20 % slower than the speeds we state (fixed in v0.1.7).</strong> Each token of a reply needs 16 rows of the pack's n-gram table (48.28 GiB), which stays on the disk until it is used. Our speed test asks the same prompt several times, so its rows were in memory. With the table not in memory, five kinds of text were written 20 to 23 % slower on the last build before the fix, and are written at most 5 % slower with it (default choice, one GB10). Who is affected: everybody; the replies are the same. What to do: update.</li>
+<li><strong>Up to v0.1.6, the MTP choice (<code>--spec mtp</code>) can accept fewer drafted tokens after a prefix-cache hit, so decoding can be slower (fixed in v0.1.7).</strong> On those versions a hit that ends inside a 256-token page clears the multi-token-prediction row at the cut point, and a hit on a page boundary keeps the row of the earlier request's next token. Continuing an earlier chat turn is one such hit: its saved prefix ends 64 tokens before that turn's prompt ends, which is almost never a page boundary. Replies are not affected: a drafted token is kept only when it equals the model's own token. The size of the slowdown has not been measured. The default DFlash2 choice does not draft from this state and is not affected. What to do: update; on an older version, send <code>{"prefix_cache": false}</code> to avoid it for one request, which then prefills its whole prompt. Reported in the public repository as REXL3/REXL3#177.</li>
+</ul>
+<h3 id="qwen4-35b-a3b">Qwen4-35B-A3B<a class="headerlink" href="#qwen4-35b-a3b" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>The draft pack is public under Apache-2.0 (resolved; was: private, source without a licence).</strong> <code>r0b0tlab/Qwen4-35B-A3B-DFlash2-EXL3-4.00bpw</code> (pinned revision <code>fad58cd4</code>) is REXL3's 4.00 bpw quantization of <code>RadixArk/Qwen4-35B-A3B-Dflash2</code> (revision <code>cb9d9b21</code>). The source declared Apache-2.0 on 2026-12-07 (revision <code>162f0a55</code>, weights unchanged), and the draft pack has been public since 2026-12-08 with the licence and attribution on its card (revision <code>fad58cd4</code>, which adds the <code>LICENSE</code> file and the card to revision <code>880b196f</code>; every other file is byte-identical between the two). The lock pins <code>fad58cd4</code>. The launcher can download it. The MTP choice needs no draft.</li>
+<li><strong>A picture of more than 4,096 tokens is refused.</strong> That is about 2,048 x 2,048 pixels (one token for 32 x 32), and the server does not shrink a larger one for this model. Who is affected: clients that send photos as a camera stores them. What to do: scale the picture down before sending it, or start the server with a larger <code>--max-image-tokens</code>, which costs memory.</li>
+<li><strong>The DFlash2 choice cannot use an existing local copy of the packs.</strong> It drafts with the lock's <code>draft</code> role, so it is served from the packs the launcher downloads. The MTP choice accepts <code>--site model_dir</code>.</li>
+<li><strong>Up to v0.1.6, a prefix-cache hit does not restore the MTP head's one-ahead row (fixed in v0.1.7)</strong> (inherited from the Flash-Next engine's prefix restore, REXL3/REXL3#177). Replies are not affected: drafts only decide how many tokens a verify step carries. Measured on the MTP choice before the fix (8 prompts of 391-4,188 tokens, every hit mid-page): identical outputs, identical accepted tokens and rounds, 7 more drafted tokens out of 1,566 on the cached runs. Who is affected: nobody visibly at the shipped cut rule. What to do: nothing.</li>
+<li><strong>From v0.1.5 to v0.1.6, prompts of more than 128 tokens are read in FP8 (fixed in v0.1.7).</strong> The model was released in bf16, and the rounding moves the pack away from it: on 32 held-out texts the KL against the original model was 0.0795 with the rounding and 0.0677 without it (v0.1.4: 0.0678). Who is affected: everybody, on both choices; many longer answers read differently than in v0.1.4. Prompts are read 6 to 7 % slower without the rounding, and about 10 % faster than in v0.1.4. What to do: update.</li>
+<li><strong>Up to v0.1.6, replies are written up to 30 % slower during the first ~50 s after ready (fixed in v0.1.7).</strong> The server is ready before its n-gram table (38.15 GiB) has been read into memory, and each row a reply needed waited for the disk by itself. A reply step now asks for all of its rows at once: straight after the start, five kinds of text were written within 2 % of the speed with the whole table in memory (default choice, one GB10; before the fix, the first text was 29 % slower). Who is affected: everybody, on both choices, in the first minute; the replies are the same. What to do: update, or wait for the end of the read (<code>event=qwen_ngram_warm done</code>).</li>
+</ul>
+<h3 id="red-snow-53-flash-tp2">RED-SNOW-5.3-Flash (TP2)<a class="headerlink" href="#red-snow-53-flash-tp2" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>The window is 524,288 tokens, not 1,048,576.</strong> The pack advertises 1,048,576. At 1,048,576 rank 0 cannot also hold the vision tower with 1 GiB over its 2 GiB floor on this engine: with vision on it was refused at boot (the tower needed 1.60 GiB and 3.36 GiB were left at a 2 GiB floor), and with vision off its <code>MemAvailable</code> went under the floor. 1,048,576 is planned follow-up work (engine memory fixes); this profile does not carry any of the opt-ins that work uses (for example the RoCE site sizing <code>REXL3_GLM_ROCE_SITES</code> or lending the tower's scratch).</li>
+<li><strong>Images over 4,096 image tokens are scaled down to fit.</strong> The pack's processor allows 8,000 image tokens (about 6.3 megapixels); this profile caps an image at 4,096 (about 3.2 megapixels, 784 pixels a token: 14-pixel patches merged 2 x 2, e.g. about 1,792 x 1,792). A larger image is scaled, not refused: the preprocessor lowers the processor's budget to the server limit. The quality effect on fine-detail images is not measured. Up to 4 images a request.</li>
+<li><strong>Huge pages must be off on both nodes.</strong> The plan needs the memory a reserved huge-page pool would hold (<code>HugePages_Total 0</code>; <code>vm.nr_hugepages = 0</code>). With a pool reserved the host shows less <code>MemAvailable</code> and the boot is refused or the floor is not kept.</li>
+<li><strong>A cache entry lives in the KV pool's idle pages</strong> (<code>--prefix-cache pool</code>), so it survives only until a request that does not share it needs those pages. At one slot a full-window prompt that differs from the cached one (or one sent with <code>"prefix_cache": false</code>) evicts the entry before its prefill; a follow-up turn that shares the cached prefix keeps it (its shared pages are credited, not evicted). Measured: a follow-up on a 518,780-token conversation hit 518,672 cached tokens.</li>
+<li><strong>With thinking off the model may answer a tool request from memory</strong> instead of calling the tool; the same cases called the right tool with thinking on. Send <code>enable_thinking: true</code> for tool use.</li>
+<li><strong>Some replies after a tool call start with reasoning text that ends in a closing think tag.</strong> Strip everything up to the last <code>&lt;/think&gt;</code> if you need a clean answer.</li>
+</ul>
+<h3 id="models-whose-runtime-file-has-no-known-issues-list">Models whose runtime file has no known-issues list<a class="headerlink" href="#models-whose-runtime-file-has-no-known-issues-list" title="Permanent link">&para;</a></h3>
+<p>These runtime entries have no list of known issues in the form this page reads. Read the model's
+<code>KNOWN_ISSUES.md</code> in its bundle, and the release notes.</p>
+<ul>
+<li>DeepSeek-V4.1-Flash-1017</li>
+<li>DeepSeek-V4.1-Flash-1214</li>
+<li>DeepSeek-V4.1-Flash-1214-DEFUSED</li>
+<li>RED-SNOW-5.3-Flash</li>
+<li>NemoChonk-Flash-422B-A24B-Preview (two nodes)</li>
+<li>CYBER-FROST 3.8</li>
+</ul>
+<!-- END GENERATED: known-issues -->
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../install/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Install and doctor">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Install and doctor
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../launcher/" class="md-footer__link md-footer__link--next" aria-label="Next: Launcher command reference">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Launcher command reference
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

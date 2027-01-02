@@ -1,0 +1,2659 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.">
+      
+      
+      
+        <link rel="canonical" href="https://rexl3.github.io/REXL3/v0.1.7/user/launcher/">
+      
+      
+        <link rel="prev" href="../known-issues/">
+      
+      
+        <link rel="next" href="../quantize-to-serve/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+    
+    
+      
+        <title>Launcher command reference - REXL3</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#launcher-command-reference" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="REXL3" class="md-header__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            REXL3
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Launcher command reference
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="REXL3" class="md-nav__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    REXL3
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    REXL3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenAPI document
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/metrics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Models and profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/cluster-transport/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cluster transport
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/licence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Licence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/memory-planning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory planning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/model-families/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model families
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/quantizer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The quantizer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reading-a-receipt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reading a receipt
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Releases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reproducible-builds/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reproducible builds
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/speculation-and-exactness/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculation and exactness
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../choosing-a-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choosing a model and profile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../for-agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    For agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install and doctor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../known-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command line
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Command line">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refusals-of-the-command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals of the command line
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refusals-shared-by-profile-commands" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals shared by profile commands
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#doctor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        doctor
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#install-deps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        install-deps
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        setup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#print-command" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        print-command
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        status
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#stop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#logs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        logs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#verify" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#diagnostics" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        diagnostics
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reset-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        reset-state
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exit-codes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exit codes
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quantize-to-serve/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantize a checkpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Securing the endpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../single-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Single-node setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../two-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrading
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_14" >
+        
+          
+          <label class="md-nav__link" for="__nav_4_14" id="__nav_4_14_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Api
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_14_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4_14">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Api
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/chat-completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/errors-and-limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors and limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/other-endpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other endpoints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/thinking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Thinking and effort
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/vision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Images
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command line
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Command line">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refusals-of-the-command-line" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals of the command line
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refusals-shared-by-profile-commands" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals shared by profile commands
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#doctor" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        doctor
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#install-deps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        install-deps
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        setup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#print-command" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        print-command
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        status
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#stop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#logs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        logs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#verify" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#diagnostics" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        diagnostics
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reset-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        reset-state
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exit-codes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exit codes
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="launcher-command-reference">Launcher command reference<a class="headerlink" href="#launcher-command-reference" title="Permanent link">&para;</a></h1>
+<p>Every runtime bundle has one entry point, <code>./launch.sh</code>, in the bundle directory. This page lists its commands: what
+each one changes, its options, what it prints on success, its exit codes and the refusals that belong to it. The quick
+start and the install and doctor page show the commands in the order you run them; this page is the reference.</p>
+<p>Refusal names are quoted as the launcher prints them. Each name has one entry, with its cause and fix, on the
+troubleshooting page; the same entries are in the machine-readable error registry (errors.json, schema
+<code>rexl3.errors.v1</code>) that the troubleshooting page names, for scripts.</p>
+<h2 id="command-line">Command line<a class="headerlink" href="#command-line" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh [--yes] [--allow-driver-change] COMMAND [OPTIONS]
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--yes</code>, <code>--allow-driver-change</code></td>
+<td>Go <strong>before</strong> the command. They are passed to the dependency installer, which <code>install-deps</code> runs, and <code>setup</code> and <code>start</code> when the host is not ready. Any other command ignores them</td>
+</tr>
+<tr>
+<td><code>COMMAND</code></td>
+<td>One of <code>doctor</code>, <code>install-deps</code>, <code>setup</code>, <code>print-command</code>, <code>start</code>, <code>status</code>, <code>stop</code>, <code>logs</code>, <code>verify</code>, <code>diagnostics</code>, <code>reset-state</code>. Without a command, <code>./launch.sh</code> runs <code>start</code></td>
+</tr>
+<tr>
+<td><code>OPTIONS</code></td>
+<td>Go <strong>after</strong> the command. Which options a command reads is listed in its section</td>
+</tr>
+<tr>
+<td><code>-h</code>, <code>--help</code>, <code>help</code></td>
+<td>As the command, or anywhere after it (except after <code>install-deps</code>, which takes nothing): prints the usage text and exits 0</td>
+</tr>
+</tbody>
+</table>
+<p><code>--yes</code> answers yes to the installer's package prompt. It is not consent to a model download: that is
+<code>--accept-model-download</code>, after <code>setup</code> or <code>start</code>. <code>--allow-driver-change</code> lets the installer change the NVIDIA driver
+packages; without it a plan that would change them is refused.</p>
+<p>Use the same bundle, <code>--profile</code> and <code>--site</code> for every command on one server. The launcher keeps its records per
+runtime under <code>${XDG_DATA_HOME:-$HOME/.local/share}/rexl3/&lt;runtime-id&gt;/</code> (the state directory), and refuses a command
+whose profile, site or bundle does not match the record (<code>INSTANCE_PROFILE_OR_RELEASE_MISMATCH</code>).</p>
+<h3 id="options">Options<a class="headerlink" href="#options" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Read by</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--profile &lt;name&gt;</code></td>
+<td>every command except <code>doctor</code> and <code>install-deps</code></td>
+<td>The profile to use. Default: the bundle's default profile</td>
+</tr>
+<tr>
+<td><code>--site &lt;file&gt;</code></td>
+<td>every command except <code>doctor</code> and <code>install-deps</code></td>
+<td>A site file: host, port, model directory or API key for a single node; required for a two-node profile</td>
+</tr>
+<tr>
+<td><code>--accept-model-download</code></td>
+<td><code>setup</code>, <code>start</code></td>
+<td>Allows downloading missing model files</td>
+</tr>
+<tr>
+<td><code>--lines &lt;n&gt;</code></td>
+<td><code>logs</code></td>
+<td>Lines of the log tail, 1 to 1000. Default 80</td>
+</tr>
+<tr>
+<td><code>--follow</code>, <code>--no-follow</code></td>
+<td><code>logs</code></td>
+<td>Follow the log, or print the tail and exit (the default). Not both</td>
+</tr>
+<tr>
+<td><code>--rank &lt;n&gt;</code></td>
+<td><code>logs</code></td>
+<td>Two-node only: which rank's log. Default 0</td>
+</tr>
+<tr>
+<td><code>--json</code>, <code>--summary</code></td>
+<td><code>doctor</code></td>
+<td>Output form. Not both</td>
+</tr>
+</tbody>
+</table>
+<p><code>setup</code> and <code>start</code> accept only <code>--profile</code>, <code>--site</code> and <code>--accept-model-download</code>. <code>doctor</code> accepts only <code>--json</code> and
+<code>--summary</code>. <code>install-deps</code> accepts nothing after the command.</p>
+<h3 id="refusals-of-the-command-line">Refusals of the command line<a class="headerlink" href="#refusals-of-the-command-line" title="Permanent link">&para;</a></h3>
+<p>These come from <code>launch.sh</code> itself, before any check runs. All exit 2 unless noted.</p>
+<table>
+<thead>
+<tr>
+<th>Message</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Unknown command: &lt;command&gt;</code></td>
+<td>The command is not one of the eleven</td>
+</tr>
+<tr>
+<td><code>Installer flags must precede install-deps; unexpected extra arguments.</code></td>
+<td>Anything after <code>install-deps</code></td>
+</tr>
+<tr>
+<td><code>A profile or site option needs a value.</code></td>
+<td><code>setup</code> or <code>start</code> with <code>--profile</code> or <code>--site</code> and no value</td>
+</tr>
+<tr>
+<td><code>Unsupported startup option; use --profile, --site or --accept-model-download.</code></td>
+<td>Any other option after <code>setup</code> or <code>start</code></td>
+</tr>
+<tr>
+<td><code>RUN_AS_NORMAL_USER</code></td>
+<td><code>start</code> run as root (for example under <code>sudo</code>)</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_MISSING</code> (exit 20)</td>
+<td>No <code>python3</code> on the host for a command other than <code>install-deps</code>, <code>setup</code> or <code>start</code>. Run <code>./launch.sh --yes install-deps</code></td>
+</tr>
+</tbody>
+</table>
+<p>An option a command does not know is refused by its argument parser with a usage message and exit 2.</p>
+<h3 id="refusals-shared-by-profile-commands">Refusals shared by profile commands<a class="headerlink" href="#refusals-shared-by-profile-commands" title="Permanent link">&para;</a></h3>
+<p>Every command that takes <code>--profile</code> (all but <code>doctor</code> and <code>install-deps</code>) first checks the bundle, the profile and the
+site file. These refusals can come from any of them:</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UNKNOWN_PROFILE</code></td>
+<td>2</td>
+<td>The profile is not in this bundle. The message lists the bundle's profiles and its default</td>
+</tr>
+<tr>
+<td><code>CONTRACT_INVALID</code></td>
+<td>2 or 23</td>
+<td>The bundle's sealed files do not pass validation. The reason follows the colon; a missing engine binary is named there. Exit 23 when the reason is an integrity failure</td>
+</tr>
+<tr>
+<td><code>INVALID_SITE_OVERLAY</code>, <code>UNAPPROVED_SITE_FIELD</code>, <code>UNSUPPORTED_SITE_OVERRIDE</code></td>
+<td>2</td>
+<td>The site file is not an object, or sets a field this profile does not take</td>
+</tr>
+<tr>
+<td><code>INVALID_HTTP_PORT</code>, <code>HTTP_HOST_MUST_BE_LITERAL_ADDRESS</code>, <code>UNSAFE_HTTP_BINDING</code>, <code>UNSUPPORTED_NONLOOPBACK_SINGLE_BINDING</code></td>
+<td>2</td>
+<td>The site's <code>http_host</code> or <code>http_port</code> is not accepted. A single-node server binds a loopback address only</td>
+</tr>
+<tr>
+<td><code>XDG_DATA_HOME_MUST_BE_ABSOLUTE</code></td>
+<td>2</td>
+<td><code>XDG_DATA_HOME</code> is set to a relative path</td>
+</tr>
+<tr>
+<td><code>EXPLICIT_TWO_NODE_SITE_REQUIRED</code></td>
+<td>2</td>
+<td>A two-node profile without a site file that names both nodes</td>
+</tr>
+<tr>
+<td><code>INSTANCE_PROFILE_OR_RELEASE_MISMATCH</code></td>
+<td>22</td>
+<td>The state directory records a server of another profile, site or bundle of this runtime</td>
+</tr>
+<tr>
+<td><code>ENGINE_BINARY_IDENTITY_FAILED</code></td>
+<td>23</td>
+<td>The site's <code>binary_dir</code> (one node) does not lead to this version's <code>rexl3-serve</code>. The code after the colon says why</td>
+</tr>
+<tr>
+<td><code>RUNTIME_OPERATION_FAILED</code></td>
+<td>24</td>
+<td>A file or process operation failed without a named cause. Read the log</td>
+</tr>
+</tbody>
+</table>
+<h2 id="doctor">doctor<a class="headerlink" href="#doctor" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>doctor<span class="w"> </span><span class="o">[</span>--json<span class="w"> </span><span class="p">|</span><span class="w"> </span>--summary<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> nothing. It installs nothing, downloads nothing, takes no lock and starts nothing. It does not read a
+profile or a site file.</p>
+<p>It runs every static check of the bundle and the host (bundle, inherited environment, platform, pending restart, system
+packages, driver module, tools, libraries, python environment, engine binary, gpu) and reports each one. On a terminal
+it prints a table, one line per check marked <code>ok</code>, <code>warn</code>, <code>FAIL</code> or <code>skip</code>, then a verdict. When the output is piped
+or redirected, it prints the passing report as JSON on standard output and every warning and failure on standard
+error. <code>--summary</code> and <code>--json</code> choose the form explicitly.</p>
+<p><strong>On success</strong> the last line of the table is:</p>
+<div class="highlight"><pre><span></span><code>Result: DOCTOR_PASS. &lt;n&gt; checks passed. This is a static check: setup and start still verify the model files, disk space, ports and readiness. Machine-readable report: ./launch.sh doctor --json
+</code></pre></div>
+<p>With <code>--json</code>, the report on standard output has <code>"status": "DOCTOR_PASS"</code>. Warnings (<code>DRIVER_NOT_YET_QUALIFIED</code>,
+<code>DEPENDENCY_NOT_YET_QUALIFIED</code>, <code>NATIVE_NOT_YET_QUALIFIED</code>, <code>REBOOT_PENDING</code>) do not change the result.</p>
+<p><strong>Exit codes:</strong> 0 when every check passed; otherwise the exit code of the first failure (20, 21 or 23); 2 for
+<code>PROFILE_NOT_READY</code>; 130 when interrupted.</p>
+<p><strong>Its refusals:</strong> a failed check prints its name, for example <code>UNSUPPORTED_OS</code>, <code>UNSUPPORTED_ARCH</code>, <code>UNSUPPORTED_HOST</code>,
+<code>GPU_ARCH_MISMATCH</code>, <code>UNSUPPORTED_ARCHITECTURE</code>, <code>EXPECTED_ONE_LOCAL_GPU</code>, <code>UNSAFE_INHERITED_ENV</code>,
+<code>SYSTEM_DEPENDENCY_VERSION_MISMATCH</code>, <code>DRIVER_MODULE_MISMATCH</code>, <code>NATIVE_VERSION_MISMATCH</code>, <code>NATIVE_BINARY_NOT_EXECUTABLE</code>.
+A failure that is not a named check is <code>DOCTOR_CONTRACT_OR_PROBE_FAILED</code> (exit 20) or <code>CONTRACT_OR_BUNDLE_INVALID</code>
+(exit 23); an interruption is <code>DOCTOR_INTERRUPTED</code>. The troubleshooting page lists every check failure under "doctor
+and host versions".</p>
+<p><code>DOCTOR_PASS</code> does not prove that the model is present, that there is disk space, that the GPU is idle, that the port
+is free, or that the model answers.</p>
+<h2 id="install-deps">install-deps<a class="headerlink" href="#install-deps" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span><span class="o">[</span>--yes<span class="o">]</span><span class="w"> </span><span class="o">[</span>--allow-driver-change<span class="o">]</span><span class="w"> </span>install-deps
+</code></pre></div>
+<p><strong>Changes:</strong> system packages and the runtime's private Python environment. It installs only the packages the bundle's
+<code>dependencies.lock.json</code> names, at accepted versions, using <code>sudo</code> for the package step only. It never removes,
+downgrades or upgrades another package, never reboots, and changes the NVIDIA driver packages only with
+<code>--allow-driver-change</code>. It builds a hash-pinned Python environment under the state directory, writes the package
+tools' output to a private file under <code>install-logs/</code> there, then runs <code>doctor</code> on the result. It does not download a
+model and starts nothing.</p>
+<p>If <code>python3</code> itself is missing, the bundle's bootstrap first offers a fixed minimal Python package set from the signed
+Ubuntu repositories, and asks before installing it.</p>
+<p>Without <code>--yes</code> it asks before installing anything; with no terminal to ask on, it refuses with <code>APPROVAL_REQUIRED</code>.</p>
+<p><strong>On success:</strong> one progress line per step, stamped with the seconds since the command began, then:</p>
+<div class="highlight"><pre><span></span><code>DEPENDENCIES_INSTALLED_AND_VERIFIED: fresh doctor passed; model/start readiness remains separate
+Next: ./launch.sh setup prepares the model (add --accept-model-download to let it download; a two-node profile needs --site); see README section 3.
+</code></pre></div>
+<p><strong>Exit codes:</strong> 0 on success; 2 for an option after the command (<code>INVALID_INSTALLER_OPTION</code> or the launcher's own
+message) or <code>PROFILE_NOT_READY</code>; 20 for a missing approval, privilege, package or restart; 21 for an unsupported
+platform; 22 when another installer holds the lock; 23 for an integrity failure; 130 when interrupted. When the final
+<code>doctor</code> run fails, <code>install-deps</code> prints <code>PREFLIGHT_FAILED</code> and exits with <code>doctor</code>'s exit code.</p>
+<p><strong>Its refusals:</strong> <code>APPROVAL_REQUIRED</code>, <code>INSTALL_DECLINED</code>, <code>SUDO_REQUIRED</code>, <code>BOOTSTRAP_PRIVILEGE_FAILED</code>,
+<code>DRIVER_CHANGE_APPROVAL_REQUIRED</code>, <code>DRIVER_CHANGE_REQUIRES_IDLE_VERIFIED_GPU</code>, <code>REBOOT_REQUIRED</code>,
+<code>DEPENDENCY_SUPERVISION_UNAVAILABLE</code>, <code>DEPENDENCY_COMMAND_FAILED</code>, <code>DEPENDENCY_PACKAGE_UNAVAILABLE</code>, <code>INSTALL_BUSY</code>,
+<code>BUNDLE_CHANGED_DURING_INSTALL</code>, <code>UNSUPPORTED_INSTALLER_PLATFORM</code>, <code>PREFLIGHT_FAILED</code>,
+<code>DEPENDENCY_VALIDATION_OR_IO_FAILED</code>, <code>INSTALL_INTERRUPTED</code>, and the package-plan refusals (<code>PACKAGE_REMOVAL_REFUSED</code>,
+<code>PACKAGE_DOWNGRADE_REFUSED</code>, <code>BOOTSTRAP_APT_PLAN_REFUSED</code> and others). The troubleshooting page lists all of them
+under "install-deps".</p>
+<h2 id="setup">setup<a class="headerlink" href="#setup" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span><span class="o">[</span>--yes<span class="o">]</span><span class="w"> </span><span class="o">[</span>--allow-driver-change<span class="o">]</span><span class="w"> </span>setup<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--accept-model-download<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> if the host does not pass <code>doctor</code> yet, first everything <code>install-deps</code> changes (it runs the installer with the
+same <code>--yes</code> and <code>--allow-driver-change</code>). Then, for a single-node profile, it downloads the missing model files the bundle's
+<code>model.lock.json</code> pins into the state directory, and records them as verified. With a site <code>model_dir</code> it checks that
+directory read-only and never writes to it. For a two-node profile it verifies both nodes over SSH, at the same time, and
+downloads nothing. It starts no server.</p>
+<p>It begins with the host check (<code>doctor</code>). A host that passes goes straight on to the model. On any other the installer runs
+first, and the check again after it. Every model file present is hashed. When files are missing,
+it prints <code>MODEL_DOWNLOAD: up to &lt;bytes&gt; bytes into &lt;directory&gt;</code>; without <code>--accept-model-download</code> it asks on a
+terminal, and refuses with <code>MODEL_DOWNLOAD_APPROVAL_REQUIRED</code> when there is none. An interrupted download resumes at
+the same pin on the next <code>setup</code>. While it runs, a line every ten seconds says how much has arrived, and when nothing new
+has arrived for a minute it says that too: stop it with Ctrl-C and run <code>setup</code> again to go on from what is there.</p>
+<p>The check of the model reads several files at a time: 92 GiB took 11 seconds on a GB10's own disk. A disk that reports a
+moving head is read one file at a time. What the check has read does not stay in the file cache, so the server does not
+have to win that memory back first.</p>
+<p><strong>On success:</strong></p>
+<div class="highlight"><pre><span></span><code>[    0.0 s] checking this host (the same checks as ./launch.sh doctor)
+[    ... s] host check passed
+[    ... s] preparing the model for profile &lt;name&gt;
+...
+SETUP_VERIFIED
+</code></pre></div>
+<p>If the host check did not pass at first, the installer's own lines, ending with <code>DEPENDENCIES_INSTALLED_AND_VERIFIED</code>, come in
+between.</p>
+<p><strong>Exit codes:</strong> 0 on success; 2 for usage, profile and site refusals; 20 for a missing approval or download consent;
+22 for a busy model lock or too little disk; 23 when a model file or a rank does not match its lock; 24 for a runtime
+failure; 130 when interrupted. A failed host check prints <code>PREFLIGHT_FAILED</code> and exits with the host check's exit code.</p>
+<p><strong>Its refusals:</strong> <code>MODEL_DOWNLOAD_APPROVAL_REQUIRED</code>, <code>MODEL_DOWNLOAD_DECLINED</code>, <code>INSUFFICIENT_MODEL_DISK</code>,
+<code>MODEL_DOWNLOAD_FAILED</code>, <code>MODEL_REVISION_NOT_FOUND</code>, <code>MODEL_SETUP_BUSY</code>, <code>MODEL_INTEGRITY</code>,
+<code>EXISTING_MODEL_IDENTITY_FAILED</code>, <code>PREFLIGHT_FAILED</code>, and every refusal of <code>install-deps</code>. The troubleshooting page lists
+them under "setup, the model and site fields".</p>
+<h2 id="print-command">print-command<a class="headerlink" href="#print-command" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>print-command<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> nothing. It resolves the profile and the site file and prints what <code>start</code> would run. It downloads
+nothing, contacts no other node and starts nothing.</p>
+<p><strong>On success:</strong> a JSON object on standard output with the resolved <code>argv</code> and <code>env</code>, <code>profile</code>, <code>kind</code>, <code>http_host</code>,
+<code>http_port</code>, <code>foreground</code> (always <code>true</code>), <code>api_key</code> (<code>configured</code> or <code>none</code>, never the key) and the profile, model
+lock, release and site digests. The output can hold local paths; read it before you share it.</p>
+<p><strong>Exit codes:</strong> 0 on success; 2 or 23 for the shared refusals above.</p>
+<p><strong>Its refusals:</strong> only the shared ones.</p>
+<h2 id="start">start<a class="headerlink" href="#start" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span><span class="o">[</span>--yes<span class="o">]</span><span class="w"> </span><span class="o">[</span>--allow-driver-change<span class="o">]</span><span class="w"> </span>start<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--accept-model-download<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> everything <code>setup</code> changes, then it starts the server as your user, in the foreground of this terminal.
+It holds the runtime's instance lock and, on a single node, the machine's GPU lock while the server runs. It writes
+its record (<code>instance.json</code>) and a private server log (<code>logs/&lt;run-id&gt;.log</code>) in the state directory. It never kills a
+process it did not start.</p>
+<p>Steps, each printed as one line stamped with the seconds since the command began: the host check, the dependency installer
+if that check did not pass, a check that the GPU is idle and the port is free (single node), the model step, the server boot (with the
+server's own boot phases), and the profile's test requests. <code>start</code> is ready only when the server answered its health
+check, listed the expected model and completed a real chat request (and a streamed one when the profile streams).</p>
+<p><strong>On success:</strong></p>
+<div class="highlight"><pre><span></span><code>[    ... s] the server answers; sending the profile's test requests
+[    ... s] ready in ... s: host check ... s, model ... s, server boot ... s, first requests ... s
+READY: http://127.0.0.1:&lt;port&gt; (foreground; Ctrl-C or launch.sh stop to stop)
+</code></pre></div>
+<p>When the site file sets <code>api_key_file</code>, <code>start</code> also prints
+<code>API_KEY_REQUIRED: clients send "Authorization: Bearer &lt;key&gt;" with the key in &lt;file&gt;</code>.</p>
+<p><strong>A smaller window (boot-to-fit).</strong> An engine that boots at a smaller window than the profile's when the memory free
+at start-up does not hold the whole window (Ling-3.1) says so in its log, with the window asked for, the window granted
+and the least it boots at. <code>start</code> reads those three numbers from this launch's log and accepts the smaller window only
+when the server's report matches what <code>/v1/models</code> states (<code>configured_max_model_len</code> is the profile's window and
+<code>max_model_len</code> the granted one) and the granted window is at or above the server's minimum. It prints a step line and,
+before <code>READY</code>, a warning on standard error:</p>
+<div class="highlight"><pre><span></span><code>[    ... s] server: booted at a &lt;granted&gt;-token window, not the profile's &lt;requested&gt; (boot-to-fit; minimum &lt;minimum&gt;)
+BOOT_WINDOW_REDUCED: the server booted at a &lt;granted&gt;-token window, not the profile's &lt;requested&gt; tokens, ...
+</code></pre></div>
+<p>The record (<code>instance.json</code>), <code>status</code> and <code>diagnostics</code> carry <code>boot_window_fit</code> with <code>requested</code>, <code>granted</code> and
+<code>minimum</code>. Requests are limited to the granted window; stop the server, free host memory and start again for the whole
+window. Any other window still fails readiness: a smaller one without the server's report, one that does not match it,
+or a larger one.</p>
+<p><code>start</code> then keeps running. Ctrl-C, <code>SIGTERM</code>, a closed terminal or <code>./launch.sh stop</code> from another terminal stops the
+server it started and returns.</p>
+<p><strong>Exit codes:</strong> 0 when the server was stopped on request (Ctrl-C, a signal or <code>stop</code>), also before it was ready; 2 for
+usage, profile and site refusals and <code>RUN_AS_NORMAL_USER</code>; 20 for a missing approval or download consent; 21 for an
+unsupported platform; 22 for a busy GPU, GPU lock, port or instance; 23 for an integrity failure; 24 when the server
+failed to become ready, failed its test requests, or exited on its own; 130 when interrupted before the server step
+(during the host check or the installer). A failed host check prints <code>PREFLIGHT_FAILED</code>
+and exits with the host check's exit code. Use <code>status</code>, not the exit of <code>start</code>, to decide readiness.</p>
+<p><strong>Its refusals:</strong></p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>RUN_AS_NORMAL_USER</code></td>
+<td>2</td>
+<td>Run as root</td>
+</tr>
+<tr>
+<td><code>GPU_LOCK_BUSY</code></td>
+<td>22</td>
+<td>Another REXL3 server or gate on this machine holds the GPU lock</td>
+</tr>
+<tr>
+<td><code>GPU_BUSY_OR_IDLE_PROBE_FAILED</code></td>
+<td>22</td>
+<td>Another process uses the GPU, or the idle check could not run</td>
+</tr>
+<tr>
+<td><code>PORT_OCCUPIED_OR_UNAVAILABLE</code></td>
+<td>22</td>
+<td>The profile's port cannot be bound</td>
+</tr>
+<tr>
+<td><code>RUNTIME_BUSY</code></td>
+<td>22</td>
+<td>Another launcher command of this runtime holds the instance lock</td>
+</tr>
+<tr>
+<td><code>STALE_OR_REUSED_PID_REFUSED</code>, <code>ORPHANED_CLUSTER_REFUSED</code></td>
+<td>22</td>
+<td>The record names a server that may still be running. Run <code>stop</code> first</td>
+</tr>
+<tr>
+<td><code>CHILD_EXITED_BEFORE_READY</code></td>
+<td>24</td>
+<td>The server ended during boot. The message gives its exit code or signal and its last <code>error:</code> lines</td>
+</tr>
+<tr>
+<td><code>READINESS_TIMEOUT</code></td>
+<td>24</td>
+<td>The server was not ready within the profile's readiness deadline, and has been stopped. If the launcher's own check of the ranks, or of the served model and window, was still failing, the message names it</td>
+</tr>
+<tr>
+<td><code>SMOKE_...</code> names, <code>MODEL_IDENTITY_MISMATCH</code>, <code>MODEL_LIMIT_MISMATCH</code>, <code>MODEL_NOT_VALIDATED</code></td>
+<td>24</td>
+<td>The server answered, but the model, its limit or a test request was not what the profile expects</td>
+</tr>
+<tr>
+<td><code>OWNERSHIP_LOST_BEFORE_READY</code>, <code>SERVER_EXITED</code></td>
+<td>24</td>
+<td>The server stopped being this launch's own process, or exited while serving</td>
+</tr>
+<tr>
+<td><code>API_KEY_FILE_MISSING</code>, <code>INVALID_API_KEY_FILE</code>, <code>UNSAFE_API_KEY_FILE</code></td>
+<td>22</td>
+<td>The site's <code>api_key_file</code> cannot be used</td>
+</tr>
+</tbody>
+</table>
+<p>A two-node profile adds <code>CLUSTER_UP_FAILED</code>, <code>CLUSTER_STATUS_FAILED</code>, <code>CLUSTER_DEGRADED</code> and <code>CLUSTER_CLEANUP_FAILED</code>.
+Every refusal of <code>setup</code> applies too. The troubleshooting page lists them under "start and boot" and "Two-node
+profiles".</p>
+<h2 id="status">status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>status<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> nothing. When the record says ready, it checks that the recorded process still owns the port and asks
+the server for its model identity.</p>
+<p><strong>Output:</strong> one JSON line: <code>phase</code> (<code>stopped</code>, <code>preparing</code>, <code>starting</code>, <code>ready</code>, <code>stopping</code>, <code>failed</code>), <code>api_key</code>
+(<code>configured</code> or <code>none</code>) and the profile and digests, and <code>boot_window_fit</code> (<code>requested</code>, <code>granted</code>, <code>minimum</code>) when the
+server booted at a smaller window than the profile's (see <code>start</code>). <code>status</code> checks the server's window against that
+record: a smaller window other than the recorded granted one is not ready. On success:</p>
+<div class="highlight"><pre><span></span><code>{"phase": "ready", "api_key": "none", "profile": "&lt;name&gt;", ...}
+</code></pre></div>
+<p><strong>Exit codes:</strong> 0 only when the phase is <code>ready</code> and every check passed; 24 for every other phase (including no
+record: <code>"phase": "stopped"</code>) and when the ready checks fail; 22 for an ownership conflict.</p>
+<p><strong>Its refusals:</strong> <code>STALE_OR_REUSED_PID_REFUSED</code>, <code>SERVER_OWNERSHIP_MISMATCH</code> (22); <code>SMOKE_NOT_VERIFIED</code>,
+<code>CLUSTER_DEGRADED</code>, <code>MODEL_IDENTITY_MISMATCH</code> (24); <code>INSTANCE_PROFILE_OR_RELEASE_MISMATCH</code>.</p>
+<p>To wait for readiness from a script, poll <code>status</code> until it exits 0, with your own deadline. Treat any exit other than
+0 and 24 as a failure.</p>
+<h2 id="stop">stop<a class="headerlink" href="#stop" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>stop<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> stops the server this bundle started with this profile and site. While the <code>start</code> that owns it is
+running, <code>stop</code> asks that <code>start</code> to stop its server and waits for it. When that <code>start</code> is gone (killed, or its
+session ended) and the recorded server is still running, <code>stop</code> sends it <code>SIGTERM</code>, then <code>SIGKILL</code>, only if its process
+id and start identity still match the record. It never signals another process. It updates the record.</p>
+<p><strong>On success:</strong></p>
+<table>
+<thead>
+<tr>
+<th>Output</th>
+<th>Exit</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>STOPPED</code></td>
+<td>0</td>
+<td>A clean stop, or nothing was running</td>
+</tr>
+<tr>
+<td><code>STOPPED_FORCED: server required SIGKILL; inspect server_exit_code in diagnostics</code></td>
+<td>24</td>
+<td>The server did not finish its graceful stop and was killed. It has stopped; <code>diagnostics</code> shows <code>forced_stop: true</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Exit codes:</strong> 0 or 24 as above; 22 for a refused stop; 24 when the stop timed out.</p>
+<p><strong>Its refusals:</strong> <code>INSTANCE_STARTING_RETRY_STOP</code> (a <code>start</code> holds the lock but has not written its record yet: run
+<code>stop</code> again), <code>STALE_OR_REUSED_PID_REFUSED</code>, <code>INSTANCE_CHANGED_DURING_STOP</code>, <code>ORPHANED_CLUSTER_REFUSED</code> (22);
+<code>STOP_TIMEOUT</code>, <code>CLUSTER_CLEANUP_FAILED</code> (24). The troubleshooting page lists them under "stop, status, logs and
+reset-state".</p>
+<h2 id="logs">logs<a class="headerlink" href="#logs" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>logs<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--lines<span class="w"> </span>&lt;n&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--follow<span class="w"> </span><span class="p">|</span><span class="w"> </span>--no-follow<span class="o">]</span><span class="w"> </span><span class="o">[</span>--rank<span class="w"> </span>&lt;n&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> nothing. It prints the last <code>--lines</code> lines (default 80) of the server log of the latest <code>start</code>, and
+exits. With <code>--follow</code> (single node only) it keeps printing new lines until the server's <code>start</code> ends. A two-node
+profile prints the log of rank <code>--rank</code> (default 0).</p>
+<p><strong>On success:</strong> the log lines, exit 0. The log is raw server output: it can hold prompts, answers and local paths.
+Read it before you share it.</p>
+<p><strong>Exit codes:</strong> 0 on success; 2 for invalid options; 24 when there is no log yet.</p>
+<p><strong>Its refusals:</strong> <code>INVALID_LOG_OPTIONS</code> (<code>--lines</code> outside 1 to 1000, or a negative <code>--rank</code>),
+<code>NO_OWNED_LOG</code> (no server has been started from this bundle with this profile and site), and for two nodes
+<code>CLUSTER_LOG_FOLLOW_UNSUPPORTED</code> and <code>CLUSTER_LOGS_FAILED</code>.</p>
+<h2 id="verify">verify<a class="headerlink" href="#verify" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>verify<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> nothing; it downloads nothing. It checks the bundle and hashes every model file the profile uses against
+<code>model.lock.json</code>. For a two-node profile it verifies both nodes over SSH.</p>
+<p><strong>On success:</strong></p>
+<div class="highlight"><pre><span></span><code>BUNDLE_AND_MODELS_VERIFIED
+</code></pre></div>
+<p><strong>Exit codes:</strong> 0 on success; 2 for usage, profile and site refusals; 22 when <code>setup</code> holds the model lock; 23 when a
+file is missing or does not match.</p>
+<p><strong>Its refusals:</strong> <code>MODEL_INTEGRITY</code> (a file is missing, changed or not listed; <code>verify</code> never downloads, so run
+<code>setup</code>), <code>EXISTING_MODEL_IDENTITY_FAILED</code> (a site <code>model_dir</code> does not match), <code>MODEL_SETUP_BUSY</code>.</p>
+<h2 id="diagnostics">diagnostics<a class="headerlink" href="#diagnostics" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>diagnostics<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> writes <code>diagnostics.json</code> in the state directory. Nothing else.</p>
+<p><strong>On success:</strong> the same report, printed as JSON (schema <code>rexl3.diagnostics.v1</code>): <code>runtime_id</code>, the profile and the
+profile, model lock, release and site digests, the recorded <code>phase</code>, <code>state_matches</code>, <code>bundle_integrity</code>,
+<code>model_revision</code>, <code>production_commit</code>, <code>forced_stop</code>, <code>api_key</code>, <code>server_exit_code</code> and <code>boot_window_fit</code> (the
+recorded boot's <code>requested</code>, <code>granted</code> and <code>minimum</code> windows when it booted at a smaller window than the profile's, else
+<code>null</code>). It holds no logs, prompts,
+answers, environment values, credentials, host names or paths. Read it before you share it. <code>phase</code> is what the record
+says, not a fresh check: use <code>status</code> for that.</p>
+<p><strong>Exit codes:</strong> 0 on success; 2 or 23 when the bundle does not validate.</p>
+<p><strong>Its refusals:</strong> <code>DIAGNOSTICS_REFUSED_INVALID_CONTRACT</code>, printed in place of <code>CONTRACT_INVALID</code> so that no file content
+reaches the report.</p>
+<h2 id="reset-state">reset-state<a class="headerlink" href="#reset-state" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>reset-state<span class="w"> </span><span class="o">[</span>--profile<span class="w"> </span>&lt;name&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--site<span class="w"> </span>&lt;file&gt;<span class="o">]</span>
+</code></pre></div>
+<p><strong>Changes:</strong> deletes the launcher's records of the server (<code>instance.json</code> and any pending stop request) in the state
+directory. It keeps the models, the logs, the Python environment and your site files. If the record names a server
+whose <code>start</code> is gone, it first stops that server the way <code>stop</code> does. Run it only after you have checked that no
+server from this bundle is running.</p>
+<p><strong>On success:</strong></p>
+<div class="highlight"><pre><span></span><code>STATE_RESET: models, logs, dependency environment and user configuration preserved
+</code></pre></div>
+<p><strong>Exit codes:</strong> 0 on success; 22 when a recorded process may still be running or a command holds the lock; 24 when a
+stop it had to make failed.</p>
+<p><strong>Its refusals:</strong> <code>RUNTIME_BUSY</code> (a <code>start</code> or another command holds the instance lock), <code>STALE_OR_REUSED_PID_REFUSED</code>
+(a recorded process id is in use), <code>ORPHANED_CLUSTER_REFUSED</code>, <code>UNSAFE_INSTANCE_STATE</code>.</p>
+<h2 id="exit-codes">Exit codes<a class="headerlink" href="#exit-codes" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Exit</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>Succeeded. For <code>status</code>, ready. For <code>start</code>, stopped on request</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Usage: an unknown command or option, an unknown profile, a refused site field, or a bundle that does not validate</td>
+</tr>
+<tr>
+<td>20</td>
+<td>A dependency, privilege, approval, restart or download consent is missing</td>
+</tr>
+<tr>
+<td>21</td>
+<td>Unsupported platform or GPU, or an unsafe inherited environment variable</td>
+</tr>
+<tr>
+<td>22</td>
+<td>A conflict: a busy GPU, port or lock, too little disk, unsafe state, or a recorded process that may still run</td>
+</tr>
+<tr>
+<td>23</td>
+<td>Integrity: the bundle, the engine binary or the model does not match its lock</td>
+</tr>
+<tr>
+<td>24</td>
+<td>Runtime: the server did not become ready or stopped; <code>status</code> not ready; <code>stop</code> had to kill the server</td>
+</tr>
+<tr>
+<td>130</td>
+<td>Interrupted</td>
+</tr>
+</tbody>
+</table>
+<p>The troubleshooting page has the same table and every refusal name with its cause and fix.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../known-issues/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Known issues">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Known issues
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../quantize-to-serve/" class="md-footer__link md-footer__link--next" aria-label="Next: Quantize a checkpoint">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Quantize a checkpoint
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

@@ -1,0 +1,3392 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.">
+      
+      
+      
+        <link rel="canonical" href="https://rexl3.github.io/REXL3/v0.1.7/user/troubleshooting/">
+      
+      
+        <link rel="prev" href="../single-node/">
+      
+      
+        <link rel="next" href="../two-node/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+    
+    
+      
+        <title>Troubleshooting - REXL3</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#troubleshooting" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="REXL3" class="md-header__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            REXL3
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Troubleshooting
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="REXL3" class="md-nav__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    REXL3
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    REXL3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenAPI document
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/metrics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Models and profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/cluster-transport/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cluster transport
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/licence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Licence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/memory-planning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory planning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/model-families/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model families
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/quantizer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The quantizer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reading-a-receipt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reading a receipt
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Releases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reproducible-builds/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reproducible builds
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/speculation-and-exactness/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculation and exactness
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../choosing-a-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choosing a model and profile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../for-agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    For agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install and doctor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../known-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../launcher/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quantize-to-serve/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantize a checkpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Securing the endpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../single-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Single-node setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#start-here" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Start here
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exit-codes-of-the-launcher" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exit codes of the launcher
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exit-codes-of-the-server" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exit codes of the server
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#download-verify-and-the-bundle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Download, verify and the bundle
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#install-deps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        install-deps
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#doctor-and-host-versions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        doctor and host versions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#setup-the-model-and-site-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        setup, the model and site fields
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="setup, the model and site fields">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-locked-model-revision-is-gone" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The locked model revision is gone
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-state-directory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The state directory
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start-and-boot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        start and boot
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#running-http-errors-and-server-events" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running: HTTP errors and server events
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#stop-status-logs-and-reset-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop, status, logs and reset-state
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#two-node-profiles" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Two-node profiles
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reporting-a-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reporting a problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../two-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrading
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_14" >
+        
+          
+          <label class="md-nav__link" for="__nav_4_14" id="__nav_4_14_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Api
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_14_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4_14">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Api
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/chat-completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/errors-and-limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors and limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/other-endpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other endpoints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/thinking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Thinking and effort
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/vision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Images
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#start-here" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Start here
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exit-codes-of-the-launcher" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exit codes of the launcher
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#exit-codes-of-the-server" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exit codes of the server
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#download-verify-and-the-bundle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Download, verify and the bundle
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#install-deps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        install-deps
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#doctor-and-host-versions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        doctor and host versions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#setup-the-model-and-site-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        setup, the model and site fields
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="setup, the model and site fields">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-locked-model-revision-is-gone" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The locked model revision is gone
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-state-directory" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The state directory
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start-and-boot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        start and boot
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#running-http-errors-and-server-events" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Running: HTTP errors and server events
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#stop-status-logs-and-reset-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        stop, status, logs and reset-state
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#two-node-profiles" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Two-node profiles
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reporting-a-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reporting a problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="troubleshooting">Troubleshooting<a class="headerlink" href="#troubleshooting" title="Permanent link">&para;</a></h1>
+<p>This page is keyed by the name the launcher or the server prints. Find the name, read what it means, do what the row
+says. The same entries, with the exact message text, the exit code and the code location, are in
+<code>docs/reference/errors.json</code> (schema <code>rexl3.errors.v1</code>), for scripts and agents.</p>
+<h2 id="start-here">Start here<a class="headerlink" href="#start-here" title="Permanent link">&para;</a></h2>
+<ol>
+<li>Run <code>./launch.sh doctor</code>. It runs every static check and marks each <code>ok</code>, <code>warn</code>, <code>FAIL</code> or <code>skip</code>. Fix the <code>FAIL</code>
+   lines from the top, then run it again.</li>
+<li>Run <code>./launch.sh status</code> with the same <code>--profile</code> and <code>--site</code> you used for <code>start</code>. Exit 0 means ready; exit 24
+   means not ready.</li>
+<li>Read the server log: <code>./launch.sh logs --lines 200 --no-follow</code> (two nodes: add <code>--rank 0</code> or <code>--rank 1</code>).</li>
+<li>Run <code>./launch.sh diagnostics</code>. It prints an allow-listed JSON report without logs, prompts or credentials. Read it
+   before you share it.</li>
+</ol>
+<p>Use the same bundle, profile and site file for every command on one server. Never edit a lock, a hash or a profile to
+get past a refusal, and never kill a process the launcher did not start.</p>
+<h2 id="exit-codes-of-the-launcher">Exit codes of the launcher<a class="headerlink" href="#exit-codes-of-the-launcher" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Exit</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>Succeeded. Only <code>status</code> 0 means the server is verified ready; <code>stop</code> returns 0 when already stopped; <code>doctor</code> 0 is a static check, not inference</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Usage: an unsupported option, profile or site field, or an invalid bundle contract</td>
+</tr>
+<tr>
+<td>20</td>
+<td>A dependency, privilege or approval is missing, a package is at a refused version, a restart is required, or model-download consent is missing</td>
+</tr>
+<tr>
+<td>21</td>
+<td>Unsupported platform or GPU, or an unsafe inherited environment variable</td>
+</tr>
+<tr>
+<td>22</td>
+<td>A conflict: a busy GPU, port or lock, too little disk, an unsafe state path, or a stale process identity</td>
+</tr>
+<tr>
+<td>23</td>
+<td>Integrity: the bundle, the engine binary or the model does not match its lock, or a rank failed its identity check</td>
+</tr>
+<tr>
+<td>24</td>
+<td>Runtime: the server failed to become ready or stopped, <code>status</code> is not ready, or <code>stop</code> had to kill the server (<code>STOPPED_FORCED</code>)</td>
+</tr>
+<tr>
+<td>130</td>
+<td>Interrupted</td>
+</tr>
+</tbody>
+</table>
+<p>A warning (<code>..._NOT_YET_QUALIFIED</code>, <code>REBOOT_PENDING</code>) does not change the exit code.</p>
+<h2 id="exit-codes-of-the-server">Exit codes of the server<a class="headerlink" href="#exit-codes-of-the-server" title="Permanent link">&para;</a></h2>
+<p>The launcher reports these as <code>CHILD_EXITED_BEFORE_READY</code> or <code>SERVER_EXITED</code> with the code, and the server's log has the
+named event.</p>
+<table>
+<thead>
+<tr>
+<th>Exit</th>
+<th>Log line</th>
+<th>Meaning</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>error: &lt;reason&gt;</code></td>
+<td>A refused start after the arguments parsed: the pack's family refused by preflight, a tokenizer or chat template that does not load, no eos_token_id, the port in use, image preprocessing that cannot be set up.</td>
+<td>Fix what the error: line names; restarting repeats it.</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>&lt;usage message&gt;</code></td>
+<td>A usage error: an unknown flag, a missing --model, or a flag value that does not parse or is out of range.</td>
+<td>Correct the command line. Under the launcher this means the bundle was changed; download it again.</td>
+</tr>
+<tr>
+<td>70</td>
+<td><code>event=tp_group_lost_exit</code></td>
+<td>Two-node: a rank lost its peer and ended the group.</td>
+<td>Stop and start the whole two-node group again; check the direct link.</td>
+</tr>
+<tr>
+<td>70</td>
+<td><code>event=exit code=70</code></td>
+<td>The engine cannot go on: a fatal CUDA or backend error, the engine failing to quiesce, or too many consecutive recoverable step errors. Requests in flight are answered with an error first.</td>
+<td>Start again after a pause; report a repeat with the server log.</td>
+</tr>
+<tr>
+<td>101</td>
+<td><code>error: cannot start the engine: &lt;reason&gt;</code></td>
+<td>A panic on the engine thread, including a boot refused there: an unvalidated pack, a memory plan that does not fit, a pack the loader refuses.</td>
+<td>Read the error: line before it. A memory plan that does not fit usually means other work holds memory: stop it and start again.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=engine_join_failed</code></td>
+<td>The engine thread panicked while stopping.</td>
+<td>Report it with the server log.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=progress_watchdog</code></td>
+<td>The engine's heartbeat was older than the budget of its phase (loading, prefill or steady), so the server aborted (SIGABRT) rather than hold the port.</td>
+<td>Start again; report a repeat with the server log.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=shutdown_watchdog</code></td>
+<td>The process was still alive the shutdown grace plus 3 s after a stop.</td>
+<td>None for a stop you asked for; report a repeat.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=tp_boot_timeout</code></td>
+<td>Two-node: the group did not finish booting within --tp-ready-timeout.</td>
+<td>Check that both nodes started and can reach each other on the site's tp_port; start the group again.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=tp_follower_panicked</code></td>
+<td>Two-node: the follower panicked.</td>
+<td>Report it with both ranks' logs.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=tp_follower_stop_timeout</code></td>
+<td>Two-node: the follower did not stop inside the grace.</td>
+<td>None for a stop you asked for; report a repeat.</td>
+</tr>
+<tr>
+<td>134 (SIGABRT)</td>
+<td><code>event=tp_group_lost_hang</code></td>
+<td>Two-node: a collective call stuck with a lost peer, so the rank aborted.</td>
+<td>Stop and start the whole group; check the direct link.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="download-verify-and-the-bundle">Download, verify and the bundle<a class="headerlink" href="#download-verify-and-the-bundle" title="Permanent link">&para;</a></h2>
+<p>The release assets, the extracted bundle and its sealed locks.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>BOOTSTRAP_PACKAGE_MAPPING_INCOMPLETE</code>, <code>CLUSTER_GROUP_MISSING_OR_AMBIGUOUS</code>, <code>CLUSTER_HTTP_BINDING_MISMATCH</code>, <code>CLUSTER_KNOBS_NOT_PINNED</code>, <code>CLUSTER_MUST_USE_PINNED_LOCAL_BINARY_AND_MANAGED_PACK</code>, <code>CLUSTER_NCCL_MUST_BE_EXPLICIT</code>, <code>CLUSTER_NODE_MISSING</code>, <code>CLUSTER_PROFILE_ARGV_OR_ENV_MISMATCH</code>, <code>CLUSTER_PROFILE_DRIFT</code>, <code>CLUSTER_REMOTE_IDENTITY_UNSUPPORTED</code>, <code>CLUSTER_TIMEOUT_MUST_BE_EXPLICIT</code>, <code>COMMAND_INSTALL_MAPPING_MISSING</code>, <code>CONTRACT_INVALID</code>, <code>CONTRACT_OR_BUNDLE_INVALID</code>, <code>CPU_STUB_OR_DIRTY_NATIVE_IDENTITY_REFUSED</code>, <code>DEPENDENCY_APT_LIST_INVALID</code>, <code>DEPENDENCY_PACKAGE_RECORD_INVALID</code>, <code>DEPENDENCY_POLICY_INVALID</code>, <code>DEPENDENCY_QUALIFICATION_INVALID</code>, <code>DEPENDENCY_VERSION_POLICY_REQUIRED</code>, <code>DIAGNOSTICS_REFUSED_INVALID_CONTRACT</code>, <code>DRAFT_PATH_MISMATCH</code>, <code>DRIVER_RANGE_INCOMPLETE</code>, <code>DRIVER_RANGE_INVALID</code>, <code>DUPLICATE_PACKAGE_RECORD</code>, <code>DUPLICATE_PROFILE_FLAG</code>, <code>HTTP_HOST_ARGV_MISMATCH</code>, <code>HTTP_PORT_ARGV_MISMATCH</code>, <code>INVALID_ATTESTED_CLUSTER</code>, <code>INVALID_ATTESTED_TOPOLOGY</code>, <code>INVALID_CLUSTER_CLEANUP_BUDGET</code>, <code>INVALID_CLUSTER_ENV</code>, <code>INVALID_PACKAGE_NAME</code>, <code>INVALID_PACKAGE_VERSION</code>, <code>LIBRARY_INSTALL_MAPPING_MISSING</code>, <code>MISSING_PROFILE_FLAG_VALUE</code>, <code>MODEL_CONTRACT_INVALID</code>, <code>MODEL_PATH_MUST_BE_MANAGED</code>, <code>NATIVE_COMMIT_MISMATCH</code>, <code>NATIVE_COMMIT_NOT_BOUND_TO_PRODUCTION</code>, <code>NATIVE_CUDA_ARCH_MISMATCH</code>, <code>NATIVE_GPU_ARCH_MISMATCH</code>, <code>NATIVE_KERNEL_HASH_INVALID</code>, <code>NATIVE_PACKAGE_REQUIRES_STRICT_VERSION</code>, <code>NATIVE_RELEASE_VERSION_MISMATCH</code>, <code>NATIVE_VERSION_CONTRACT_INCOMPLETE</code>, <code>NATIVE_VERSION_CONTRACT_INVALID</code>, <code>NVIDIA_SMI_INSTALL_MAPPING_MISSING</code>, <code>OFFICIAL_HF_CLIENT_PIN_REQUIRED</code>, <code>PYTHON_REQUIREMENTS_DUPLICATE</code>, <code>PYTHON_REQUIREMENTS_INCOMPLETE</code>, <code>PYTHON_REQUIREMENTS_NOT_HASH_LOCKED</code>, <code>PYTHON_REQUIREMENTS_NOT_IN_RELEASE</code>, <code>PYTHON_REQUIREMENTS_TOO_LARGE</code>, <code>RELEASE_DIGEST_ALIAS_MISMATCH</code>, <code>RELEASE_IDENTITY_MISMATCH</code>, <code>RELEASE_LOCK_INVALID</code>, <code>RELEASE_LOCK_MODE_MISMATCH</code>, <code>RELEASE_SBOM_MISSING</code>, <code>STRICT_SSH_TRUST_REQUIRED</code>, <code>UNPINNED_REMOTE_LIBRARY</code>, <code>UNRESOLVED_CLUSTER_TOKEN</code>, <code>UNRESOLVED_ENV_TOKEN</code>, <code>UNREVIEWED_PACKAGE_MAPPING</code>, <code>UNSAFE_CLUSTER_ENV</code>, <code>UNSAFE_OR_UNRESOLVED_CLUSTER_CONFIG</code>, <code>UNSUPPORTED_CLUSTER_ENV_FILE</code>, <code>UNSUPPORTED_CLUSTER_RANK_MAP</code></td>
+<td>2, 23</td>
+<td>The bundle's sealed contract (profile, locks, cluster file or the engine binary's recorded identity) did not pass validation. A released bundle passes these checks, so the bundle was changed, is incomplete or is not a release. CONTRACT_OR_BUNDLE_INVALID and CONTRACT_INVALID carry the reason after the colon; a missing engine binary is named there.</td>
+<td>Do not edit profile.json, the locks or the cluster file. Download the release assets again into a new directory, verify them against the approval and extract again. If it repeats with verified assets, report it with the release tag and the bundle SHA-256.</td>
+</tr>
+<tr>
+<td><code>BUNDLE_INTEGRITY_FAILED</code>, <code>BUNDLE_MODE_MISMATCH</code>, <code>CONFIGURATION_HASH_MISMATCH</code>, <code>EXTRA_MANAGED_FILE</code>, <code>PATH_ESCAPES_ROOT</code>, <code>RELEASE_INVENTORY_INCOMPLETE</code>, <code>SYMLINK_REFUSED</code>, <code>UNSAFE_BUNDLE_PATH</code>, <code>UNSAFE_OR_MISSING_FILE</code></td>
+<td>2, 23</td>
+<td>A file of the extracted bundle differs from the release lock: changed, missing, extra, a link, or with another mode. The message names the file.</td>
+<td>Do not edit the bundle or its locks. Download the release assets again into a new directory, verify them against the approval and extract again. If it repeats with verified assets, report it with the release tag and the bundle SHA-256. A missing bin/rexl3-serve or bin/rexl3-cluster is the engine binary: download it from the release as the approval names it and install it with mode 0755.</td>
+</tr>
+<tr>
+<td><code>PROFILE_NOT_READY</code></td>
+<td>2</td>
+<td>The directory is not a finished release bundle (for example a development tree).</td>
+<td>Use a bundle extracted from a release asset.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="install-deps">install-deps<a class="headerlink" href="#install-deps" title="Permanent link">&para;</a></h2>
+<p>System packages, the package manager and the private Python environment.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>APPROVAL_REQUIRED</code></td>
+<td>20</td>
+<td>install-deps needs to install packages, was run without --yes, and has no terminal to ask on (for example from a script).</td>
+<td>Run ./launch.sh --yes install-deps.</td>
+</tr>
+<tr>
+<td><code>APT_CONFIGURATION_PLAN_UNPARSEABLE</code>, <code>APT_PINNED_VERSION_UNAVAILABLE_OR_PLAN_INCOMPLETE</code>, <code>APT_PLAN_UNPARSEABLE</code>, <code>APT_PLAN_VERSION_MISMATCH</code>, <code>BASE_PACKAGE_UPGRADE_REFUSED</code>, <code>BASE_PACKAGE_VERSION_CHANGE_REFUSED</code>, <code>BOOTSTRAP_APT_PLAN_REFUSED</code>, <code>PACKAGE_DOWNGRADE_REFUSED</code>, <code>PACKAGE_REMOVAL_REFUSED</code>, <code>UNREVIEWED_APT_CONFIGURATION</code>, <code>UNREVIEWED_APT_SOLVER_CHANGE</code></td>
+<td>20</td>
+<td>The package manager's simulated plan would do something the installer never does: remove, downgrade or change an installed package, install a package the lock does not list, or install a locked package at another version. Nothing was installed. The message names the package; the simulated plan is in the install log.</td>
+<td>Resolve the named package with the host administrator (for example finish or undo a half-installed package, or install an accepted version yourself), then run ./launch.sh --yes install-deps again.</td>
+</tr>
+<tr>
+<td><code>BOOTSTRAP_APT_INSTALL_FAILED</code>, <code>BOOTSTRAP_APT_PLAN_FAILED</code>, <code>BOOTSTRAP_APT_UPDATE_FAILED</code>, <code>BOOTSTRAP_DPKG_FAILED</code>, <code>DPKG_QUERY_FAILED</code>, <code>DPKG_VERSION_COMPARISON_FAILED</code>, <code>DPKG_VERSION_READBACK_INVALID</code>, <code>SYSTEM_DEPENDENCY_READBACK_FAILED</code>, <code>SYSTEM_DEPENDENCY_READBACK_VERSION_FAILED</code></td>
+<td>20</td>
+<td>The host package manager (apt or dpkg) failed or returned something the installer could not read.</td>
+<td>Check the network, the signed Ubuntu and NVIDIA repositories, and that no other package operation holds the package lock (apt, unattended-upgrades). Fix what the package manager reports, then run ./launch.sh --yes install-deps again.</td>
+</tr>
+<tr>
+<td><code>BOOTSTRAP_BASE_REQUIRED</code></td>
+<td>20</td>
+<td>apt, dpkg, coreutils or the systemd tools do not work on this host.</td>
+<td>Use a standard Ubuntu 24.04 installation.</td>
+</tr>
+<tr>
+<td><code>BOOTSTRAP_DRAIN_PENDING</code>, <code>DEPENDENCY_DRAIN_PENDING</code></td>
+<td></td>
+<td>A supervised package command was stopped, and the installer is waiting until its systemd unit and cgroup are verified empty. It keeps its lock until then.</td>
+<td>Wait, or ask the host administrator to stop the named unit. Do not kill the installer to get past it.</td>
+</tr>
+<tr>
+<td><code>BOOTSTRAP_PRIVILEGE_FAILED</code></td>
+<td>20</td>
+<td>sudo could not be used for the package step.</td>
+<td>Run install-deps from an interactive terminal where sudo works for your account.</td>
+</tr>
+<tr>
+<td><code>BOOTSTRAP_PYTHON_READBACK_FAILED</code>, <code>HF_CLIENT_DESCRIPTOR_INVALID</code>, <code>HF_CLIENT_MISSING</code>, <code>HF_CLIENT_REQUIREMENTS_MISMATCH</code>, <code>PYTHON_ENVIRONMENT_DESCRIPTOR_MISMATCH</code>, <code>PYTHON_ENVIRONMENT_INCOMPLETE</code>, <code>PYTHON_ENVIRONMENT_MISSING</code>, <code>PYTHON_ENVIRONMENT_NOT_ISOLATED</code>, <code>PYTHON_ENVIRONMENT_READBACK_INVALID</code>, <code>PYTHON_OR_HF_INSTALL_INCOMPLETE</code>, <code>PYTHON_PACKAGE_VERSION_READBACK_FAILED</code>, <code>PYTHON_REQUIREMENTS_CHANGED_DURING_INSTALL</code>, <code>PYTHON_REQUIREMENTS_SNAPSHOT_READBACK_FAILED</code>, <code>UNPINNED_PYTHON_PACKAGE_REFUSED</code>, <code>VENV_CONTEXT_READBACK_FAILED</code>, <code>VENV_CREATION_READBACK_FAILED</code>, <code>VENV_NOT_ISOLATED</code></td>
+<td>20, 23</td>
+<td>The runtime's private Python environment is missing, incomplete, not isolated from the system Python, or does not match the hash-locked requirements of this bundle.</td>
+<td>Run ./launch.sh --yes install-deps; it rebuilds the private environment. Do not install packages into it with pip yourself.</td>
+</tr>
+<tr>
+<td><code>BOOTSTRAP_SUPERVISION_REQUIRED</code></td>
+<td>20</td>
+<td>systemd with cgroup v2 is not running (for example inside a container or chroot).</td>
+<td>Run the launcher on the host itself, logged in directly.</td>
+</tr>
+<tr>
+<td><code>BUNDLE_CHANGED_DURING_INSTALL</code>, <code>INSTALL_BUSY</code>, <code>UNSAFE_INSTALL_LOCK</code></td>
+<td>22, 23</td>
+<td>Another installer is running for this runtime, the bundle changed while installing, or the installer lock file is unsafe.</td>
+<td>Let the other install finish, then run ./launch.sh --yes install-deps again. Do not change bundle files during an install.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCIES_INSTALLED_AND_VERIFIED</code></td>
+<td>0</td>
+<td>install-deps finished and the doctor run after it passed.</td>
+<td>Continue with setup.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_COMMAND_FAILED</code>, <code>DEPENDENCY_COMMAND_INVALID</code>, <code>DEPENDENCY_COMMAND_UNAVAILABLE</code>, <code>DEPENDENCY_INTERRUPTED</code>, <code>DEPENDENCY_OUTPUT_LIMIT</code>, <code>DEPENDENCY_SUPERVISION_FAILED</code>, <code>DEPENDENCY_SUPERVISION_REQUIRES_MAIN_THREAD</code>, <code>DEPENDENCY_TIMEOUT</code>, <code>INTERACTIVE_COMMAND_REFUSED</code>, <code>PRIVILEGED_COMMAND_REFUSED</code></td>
+<td>20</td>
+<td>A package or probe command run by the installer failed, was not found, ran too long, printed too much, was interrupted, or lost its systemd supervision. Its output is kept in a private file under the runtime's install-logs/ directory, named in the message.</td>
+<td>Read that file, fix what the tool names (a repository, a package lock held by another operation, the network), then run ./launch.sh --yes install-deps again. Review the file before sharing it.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_MISSING</code>, <code>LIBRARY_MISSING</code>, <code>SYSTEM_DEPENDENCY_MISSING</code></td>
+<td>20</td>
+<td>A locked system package, command or library is not installed.</td>
+<td>Run ./launch.sh --yes install-deps.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_PACKAGE_UNAVAILABLE</code></td>
+<td>20</td>
+<td>A locked package version is not offered by the configured repositories.</td>
+<td>Install an accepted version (the message names the range) with the host package manager, then run install-deps again.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_SUPERVISION_UNAVAILABLE</code></td>
+<td>20</td>
+<td>install-deps and doctor run every command as a systemd unit of your login. The text after "Found:" says what this host lacks: systemd, cgroup v2, systemd-run, systemd 255 or newer, or a systemd user session. The last is usual after su or sudo -u, in cron, and in remote-execution tools that open no login session.</td>
+<td>Log in directly (SSH or console) as the user who runs the launcher, then run the command again.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_VALIDATION_OR_IO_FAILED</code></td>
+<td>20</td>
+<td>install-deps failed reading or checking a file and recorded no successful install.</td>
+<td>Run ./launch.sh doctor to see which check fails, then install-deps again.</td>
+</tr>
+<tr>
+<td><code>DRIVER_CHANGE_APPROVAL_REQUIRED</code></td>
+<td>20</td>
+<td>Installing the locked packages would change the NVIDIA driver, and --allow-driver-change was not given.</td>
+<td>Agree the driver change with the host administrator, then run ./launch.sh --yes --allow-driver-change install-deps, or install an accepted 580-branch driver yourself.</td>
+</tr>
+<tr>
+<td><code>DRIVER_CHANGE_REQUIRES_IDLE_VERIFIED_GPU</code></td>
+<td>20</td>
+<td>A driver change was asked for but the GPU is not idle or the current driver does not work.</td>
+<td>The host administrator must repair or install the driver; the launcher does not.</td>
+</tr>
+<tr>
+<td><code>DRIVER_PACKAGE_UNAVAILABLE</code></td>
+<td>20</td>
+<td>The driver build install-deps would install is no longer offered by the configured repositories.</td>
+<td>Install any 580-branch driver at or above the tested floor (the message names it) with the host package manager, restart, and run ./launch.sh doctor.</td>
+</tr>
+<tr>
+<td><code>INSTALL_DECLINED</code></td>
+<td>20</td>
+<td>You answered no at the install prompt.</td>
+<td>Run it again and answer y, or pass --yes.</td>
+</tr>
+<tr>
+<td><code>INSTALL_INTERRUPTED</code></td>
+<td>130</td>
+<td>install-deps was interrupted (Ctrl-C or a signal).</td>
+<td>Run it again. No server was started.</td>
+</tr>
+<tr>
+<td><code>INVALID_INSTALLER_OPTION</code></td>
+<td>2</td>
+<td>An option other than --yes or --allow-driver-change was given to install-deps.</td>
+<td>Put --yes and --allow-driver-change before the command and nothing after install-deps.</td>
+</tr>
+<tr>
+<td><code>PREFLIGHT_FAILED</code></td>
+<td></td>
+<td>The doctor run that ends install-deps (or begins start) failed. The message repeats the first problem it found.</td>
+<td>Run ./launch.sh doctor and fix the FAIL lines from the top.</td>
+</tr>
+<tr>
+<td><code>PYTHON_VERSION_UNSUPPORTED</code></td>
+<td>20</td>
+<td>The Python used is not Ubuntu 24.04's base Python 3.12.</td>
+<td>Use the system python3 of Ubuntu 24.04.</td>
+</tr>
+<tr>
+<td><code>REBOOT_REQUIRED</code></td>
+<td>20</td>
+<td>This install-deps run changed the NVIDIA driver packages.</td>
+<td>Restart the machine, then run ./launch.sh doctor. The launcher never reboots.</td>
+</tr>
+<tr>
+<td><code>SUDO_REQUIRED</code></td>
+<td>20</td>
+<td>sudo is not available to this account, and packages are missing.</td>
+<td>Ask the host administrator to install the packages the message names, or to grant sudo for package installs.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="doctor-and-host-versions">doctor and host versions<a class="headerlink" href="#doctor-and-host-versions" title="Permanent link">&para;</a></h2>
+<p>Static host checks, including the warnings for versions newer than the qualified ones.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CPU_STUB_BINARY_REFUSED</code>, <code>DIRTY_NATIVE_BINARY_REFUSED</code>, <code>NATIVE_BINARY_ARCH_MISMATCH</code>, <code>NATIVE_VERSION_FIELD_INVALID</code>, <code>NATIVE_VERSION_OUTPUT_INCOMPLETE</code>, <code>NATIVE_VERSION_OUTPUT_INVALID</code></td>
+<td>21, 23</td>
+<td>bin/rexl3-serve is not the sealed release build: it is a test build, a build from a modified tree, a binary for another architecture, or its --version output does not have the recorded form.</td>
+<td>Download the engine binary the approval names under engine_binaries, check its SHA-256 and install it with mode 0755.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_NOT_YET_QUALIFIED</code> (warning)</td>
+<td></td>
+<td>A CUDA runtime, cuBLAS or NCCL package is newer than its qualified versions, on the same major version. This is a warning; it is accepted.</td>
+<td>Nothing is required. Name your versions when you report a problem.</td>
+</tr>
+<tr>
+<td><code>DOCTOR_CONTRACT_OR_PROBE_FAILED</code></td>
+<td>20</td>
+<td>doctor could not read a bundle file or run a probe before any named check failed.</td>
+<td>Check the bundle (download it again if needed) and run doctor again.</td>
+</tr>
+<tr>
+<td><code>DOCTOR_INTERRUPTED</code></td>
+<td>130</td>
+<td>doctor was interrupted.</td>
+<td>Run it again. Nothing was changed.</td>
+</tr>
+<tr>
+<td><code>DOCTOR_PASS</code></td>
+<td>0</td>
+<td>Every static check passed.</td>
+<td>Continue with setup and start; they check the model, disk, port and readiness.</td>
+</tr>
+<tr>
+<td><code>DRIVER_MODULE_MISMATCH</code></td>
+<td>20</td>
+<td>The NVIDIA driver packages were upgraded without a restart, so the loaded kernel module is another build.</td>
+<td>Restart the machine. The launcher never reboots.</td>
+</tr>
+<tr>
+<td><code>DRIVER_NOT_YET_QUALIFIED</code> (warning)</td>
+<td></td>
+<td>The NVIDIA driver build is newer than the builds this release was qualified on. This is a warning; it is accepted.</td>
+<td>Nothing is required. Name your driver version when you report a problem.</td>
+</tr>
+<tr>
+<td><code>EXPECTED_ONE_LOCAL_GPU</code></td>
+<td>21</td>
+<td>nvidia-smi listed no GPU or more than one.</td>
+<td>Run on a machine with exactly one GPU, an NVIDIA GB10, and check the driver with nvidia-smi.</td>
+</tr>
+<tr>
+<td><code>GPU_ARCH_MISMATCH</code></td>
+<td>21</td>
+<td>The GPU's compute capability is not the one the bundle's kernels were compiled for.</td>
+<td>Use the bundle built for this GPU's compute capability, or build REXL3 for it (<code>REXL3_CUDA_ARCH</code>).</td>
+</tr>
+<tr>
+<td><code>NATIVE_BINARY_NOT_EXECUTABLE</code></td>
+<td>23</td>
+<td>bin/rexl3-serve is not executable.</td>
+<td>Run chmod 0755 bin/rexl3-serve in the bundle directory.</td>
+</tr>
+<tr>
+<td><code>NATIVE_NOT_YET_QUALIFIED</code> (warning)</td>
+<td></td>
+<td>A CUDA library the engine binary loaded reports a newer version than the qualified one, on the same major version. This is a warning; it is accepted.</td>
+<td>Nothing is required. Name your versions when you report a problem.</td>
+</tr>
+<tr>
+<td><code>NATIVE_VERSION_MISMATCH</code></td>
+<td>23</td>
+<td>A CUDA library the engine binary loaded is older than the qualified one, or the binary is not the sealed build.</td>
+<td>Run ./launch.sh --yes install-deps and check that no other CUDA library directory comes first in the loader path; if the binary is wrong, download it again from the release.</td>
+</tr>
+<tr>
+<td><code>REBOOT_PENDING</code> (warning)</td>
+<td></td>
+<td>The host has a pending restart (/var/run/reboot-required). This is a warning.</td>
+<td>Nothing is required. Restart when convenient.</td>
+</tr>
+<tr>
+<td><code>SYSTEM_DEPENDENCY_VERSION_MISMATCH</code></td>
+<td>20</td>
+<td>A locked package is below its tested floor, on another major version or built for another CUDA major version; or the driver is not a 580-branch build at or above the floor; or the two driver packages are different builds.</td>
+<td>Run ./launch.sh --yes install-deps, or install an accepted version (named in the message) with the host package manager.</td>
+</tr>
+<tr>
+<td><code>UNSAFE_INHERITED_ENV</code></td>
+<td>21</td>
+<td>The shell exports variables the launcher refuses to pass on: GPU selection, loader injection (LD_PRELOAD, LD_LIBRARY_PATH), CPU-stub or engine tuning overrides.</td>
+<td>Unset them (or start a clean login shell) and run the command again.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_ARCH</code></td>
+<td>21</td>
+<td>The host machine (ARM64 or x86-64) is not the one the bundle's engine binary was built for.</td>
+<td>Use the bundle built for this host machine, or build REXL3 for it.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_ARCHITECTURE</code></td>
+<td>21</td>
+<td>The GPU's compute capability is listed as unsupported in the architecture registry (<code>architectures.json</code>).</td>
+<td>Run it on a GPU architecture the registry supports; see docs/SETUP.md in the bundle.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_HOST</code></td>
+<td>21</td>
+<td>The host machine is listed as unsupported in the architecture registry (<code>architectures.json</code>).</td>
+<td>Run it on a host machine the registry supports; see docs/SETUP.md in the bundle.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_INSTALLER_PLATFORM</code></td>
+<td>21</td>
+<td>The OS is not Ubuntu 24.04 on ARM64, the only platform with a reviewed installer.</td>
+<td>Use Ubuntu 24.04 on ARM64.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_OS</code></td>
+<td>21</td>
+<td>The host is not Linux.</td>
+<td>Use Ubuntu 24.04 on an ARM64 GB10 machine.</td>
+</tr>
+<tr>
+<td><code>UNVERIFIED_ARCHITECTURE</code>, <code>UNVERIFIED_GPU</code>, <code>UNVERIFIED_HOST</code> (warning)</td>
+<td></td>
+<td>The GPU architecture, the card or the host machine is allowed but has no qualification receipt for this release (the compute capability matches the bundle's kernels). This is a warning; it is accepted.</td>
+<td>Nothing is required. Name your GPU and host when you report a problem.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="setup-the-model-and-site-fields">setup, the model and site fields<a class="headerlink" href="#setup-the-model-and-site-fields" title="Permanent link">&para;</a></h2>
+<p>Profiles, site files, the model download and its verification.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>BUNDLE_AND_MODELS_VERIFIED</code></td>
+<td>0</td>
+<td>verify finished: bundle and model files match their locks.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td><code>DEPRECATED_MODEL_REFUSED</code></td>
+<td>2</td>
+<td>The model lock names a model repository this launcher refuses as withdrawn.</td>
+<td>Use a current release of this model.</td>
+</tr>
+<tr>
+<td><code>ENGINE_BINARY_IDENTITY_FAILED</code></td>
+<td>23</td>
+<td>rexl3-serve failed the check against release.lock.json: the one in the folder the site file's binary_dir names (single node), or the bundle's own before it describes or serves a local pack. The code after the colon says which check, ENGINE_BINARY_MISMATCH for another version's file.</td>
+<td>For a site file with binary_dir: remove the field, or correct it to this version's folder. Without one: run ./launch.sh doctor and reinstall the bundle.</td>
+</tr>
+<tr>
+<td><code>EXISTING_MODEL_IDENTITY_FAILED</code></td>
+<td>23</td>
+<td>An external model_dir failed the read-only check. The code after the colon says which: UNLISTED_MODEL_DIRECTORY, UNLISTED_MODEL_PAYLOAD, PAYLOAD_HASH_MISMATCH, NONREGULAR_OR_LINKED_FILE or an UNSAFE_ code, or DIRECTORY_MISSING, NOT_A_DIRECTORY or SYMBOLIC_LINK_IN_PATH for the folder itself.</td>
+<td>Remove the unlisted entry yourself, or point model_dir at an exact copy of the locked revision. The launcher never edits that directory.</td>
+</tr>
+<tr>
+<td><code>EXISTING_MODEL_ROLES_MISMATCH</code></td>
+<td>2</td>
+<td>An external model_dir was given for a profile that also needs a draft model, or for roles the lock does not have.</td>
+<td>Use the managed download for this profile, or a site file that matches its model roles.</td>
+</tr>
+<tr>
+<td><code>HTTP_HOST_MUST_BE_LITERAL_ADDRESS</code></td>
+<td>2</td>
+<td>http_host is a host name, not an IP address.</td>
+<td>Use an IP address literal, for example 127.0.0.1.</td>
+</tr>
+<tr>
+<td><code>INSUFFICIENT_MODEL_DISK</code></td>
+<td>22</td>
+<td>Not enough free space for the missing model files plus a 1 GiB reserve. The message gives both figures.</td>
+<td>Free space on that filesystem, or set XDG_DATA_HOME to a larger disk before install-deps and setup.</td>
+</tr>
+<tr>
+<td><code>INVALID_HTTP_PORT</code></td>
+<td>2</td>
+<td>http_port is not an integer from 1 to 65535.</td>
+<td>Fix http_port in the site file.</td>
+</tr>
+<tr>
+<td><code>INVALID_SITE_LOG_REQUESTS</code></td>
+<td>2</td>
+<td>log_requests in the site file is neither true nor false.</td>
+<td>Write true or false without quotation marks, or remove the field.</td>
+</tr>
+<tr>
+<td><code>INVALID_SITE_OVERLAY</code></td>
+<td>2</td>
+<td>The site file is not a JSON object.</td>
+<td>Write the site file as a JSON object; see site.example.json.</td>
+</tr>
+<tr>
+<td><code>LOCAL_PACK_NOT_SERVABLE</code></td>
+<td>2</td>
+<td>The local pack's record says it is not servable.</td>
+<td>Validate the pack (its record must say servable) before serving it.</td>
+</tr>
+<tr>
+<td><code>LOCAL_PACK_NOT_VALIDATED</code></td>
+<td>2</td>
+<td>The local pack's record has no validation receipt.</td>
+<td>Run the local validation that writes the receipt beside the pack, then generate the profile again.</td>
+</tr>
+<tr>
+<td><code>LOCAL_PACK_RECORD_CHANGED</code></td>
+<td>2</td>
+<td>The local pack's record changed after its profile was generated.</td>
+<td>Generate the local profile again.</td>
+</tr>
+<tr>
+<td><code>LOCAL_PROFILE_STATE_INVALID</code></td>
+<td>2</td>
+<td>A profile generated for a pack made on this machine is not in the local state.</td>
+<td>Generate the local profile again with the tool that made it.</td>
+</tr>
+<tr>
+<td><code>MODELS_VERIFIED</code></td>
+<td>0</td>
+<td>The model files were verified.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td><code>MODEL_DOWNLOAD</code></td>
+<td>0</td>
+<td>Informational: how many bytes the download may fetch and where it writes.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td><code>MODEL_DOWNLOAD_APPROVAL_REQUIRED</code></td>
+<td>20</td>
+<td>The model is not downloaded and --accept-model-download was not given. --yes is not download consent.</td>
+<td>Check the size doctor reports, then run ./launch.sh --yes setup --accept-model-download.</td>
+</tr>
+<tr>
+<td><code>MODEL_DOWNLOAD_DECLINED</code></td>
+<td>20</td>
+<td>You declined the download at the prompt.</td>
+<td>Run setup again with --accept-model-download when ready.</td>
+</tr>
+<tr>
+<td><code>MODEL_DOWNLOAD_FAILED</code></td>
+<td>23</td>
+<td>The download stopped at the named file of the pinned revision.</td>
+<td>Run setup again; it resumes. If it stops at the same file, check access to huggingface.co and that the revision is still served; a complete copy you hold can be used read-only through model_dir.</td>
+</tr>
+<tr>
+<td><code>MODEL_FINGERPRINT_INVALID</code></td>
+<td>23</td>
+<td>The model's recorded fingerprint does not have the expected form.</td>
+<td>Download the release assets again into a new directory, verify them against the approval and extract again. If it repeats with verified assets, report it with the release tag and the bundle SHA-256.</td>
+</tr>
+<tr>
+<td><code>MODEL_FINGERPRINT_MISMATCH</code></td>
+<td>23</td>
+<td>The engine computed a different fingerprint for the model files than the lock records.</td>
+<td>Do not edit the lock. Run setup again to re-verify; report it if it repeats.</td>
+</tr>
+<tr>
+<td><code>MODEL_FINGERPRINT_PROBE_FAILED</code></td>
+<td>23</td>
+<td>The engine could not compute the model fingerprint.</td>
+<td>Run ./launch.sh doctor, then setup again; report it if it repeats.</td>
+</tr>
+<tr>
+<td><code>MODEL_INDEX_INVALID</code></td>
+<td>23</td>
+<td>The model's shard index does not list the shards the lock records.</td>
+<td>Run setup again to re-verify; report it if it repeats.</td>
+</tr>
+<tr>
+<td><code>MODEL_INTEGRITY</code></td>
+<td>23</td>
+<td>A model file is missing or does not match its lock (size, hash, index or fingerprint). For a missing file the message names it and the setup command.</td>
+<td>If the model was never downloaded, run setup with --accept-model-download. Otherwise do not edit hashes: keep the files for diagnosis, and report it.</td>
+</tr>
+<tr>
+<td><code>MODEL_REVISION_NOT_FOUND</code></td>
+<td>23</td>
+<td>A download failed and the runtime's Hugging Face client reports that the pack repository no longer has the commit the lock pins (its history was rewritten). Every fresh install of this runtime fails the same way.</td>
+<td>Do not edit the lock or retry. Download the locked files from the revision the maintainers name and point the runtime at them: see <a href="#the-locked-model-revision-is-gone">The locked model revision is gone</a>.</td>
+</tr>
+<tr>
+<td><code>MODEL_SETUP_BUSY</code></td>
+<td>22</td>
+<td>Another setup for this runtime holds the model lock.</td>
+<td>Wait for it to finish, then run setup again.</td>
+</tr>
+<tr>
+<td><code>RESERVED_MODEL_PATH</code></td>
+<td>2</td>
+<td>A model file in the lock uses a path the launcher reserves for its own records.</td>
+<td>Download the release assets again into a new directory, verify them against the approval and extract again. If it repeats with verified assets, report it with the release tag and the bundle SHA-256.</td>
+</tr>
+<tr>
+<td><code>SETUP_VERIFIED</code></td>
+<td>0</td>
+<td>setup finished: the model is present and verified.</td>
+<td>Continue with start.</td>
+</tr>
+<tr>
+<td><code>UNAPPROVED_SITE_FIELD</code></td>
+<td>2</td>
+<td>The site file has a field the selected profile does not accept.</td>
+<td>Remove the field. Each profile lists the site fields it accepts.</td>
+</tr>
+<tr>
+<td><code>UNKNOWN_MODEL_ROLE</code></td>
+<td>2</td>
+<td>The site file's pack field names a model role this bundle does not have.</td>
+<td>Remove pack from the site file or use a role from model.lock.json.</td>
+</tr>
+<tr>
+<td><code>UNKNOWN_PROFILE</code></td>
+<td>2</td>
+<td>The --profile name is not one of this bundle's profiles. The message lists them and the default.</td>
+<td>Pass one of the listed names.</td>
+</tr>
+<tr>
+<td><code>UNSAFE_HF_FILENAME</code></td>
+<td>2</td>
+<td>A file name in the model lock is not a safe relative path.</td>
+<td>Download the release assets again into a new directory, verify them against the approval and extract again. If it repeats with verified assets, report it with the release tag and the bundle SHA-256.</td>
+</tr>
+<tr>
+<td><code>UNSAFE_HTTP_BINDING</code></td>
+<td>2</td>
+<td>http_host is an unspecified (0.0.0.0, ::) or multicast address.</td>
+<td>Use a specific address.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_NONLOOPBACK_SINGLE_BINDING</code></td>
+<td>2</td>
+<td>A single-node profile was given a non-loopback http_host. Single-node servers listen on loopback only.</td>
+<td>Use 127.0.0.1 and reach it from other machines through an SSH tunnel or your own proxy.</td>
+</tr>
+<tr>
+<td><code>UNSUPPORTED_SITE_OVERRIDE</code></td>
+<td>2</td>
+<td>The site file sets a field this kind of profile cannot take (for example an external model directory on a profile without that binding, or api_key_file on a two-node profile without the attested adapter).</td>
+<td>Remove the field, or choose a profile that supports it.</td>
+</tr>
+<tr>
+<td><code>UNUSED_SITE_OVERRIDE</code></td>
+<td>2</td>
+<td>A site field was given that the resolved command does not use.</td>
+<td>Remove the field from the site file.</td>
+</tr>
+<tr>
+<td><code>XDG_DATA_HOME_MUST_BE_ABSOLUTE</code></td>
+<td>2</td>
+<td>XDG_DATA_HOME is set to a relative path.</td>
+<td>Set it to an absolute path, or unset it.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="the-locked-model-revision-is-gone">The locked model revision is gone<a class="headerlink" href="#the-locked-model-revision-is-gone" title="Permanent link">&para;</a></h3>
+<p>A runtime downloads each pack at the exact commit its <code>model.lock.json</code> pins. If the pack's repository on Hugging Face
+is rewritten later, that commit disappears and <code>setup</code> stops with <code>MODEL_REVISION_NOT_FOUND</code> (bundles before v0.1.4
+show <code>MODEL_DOWNLOAD_FAILED</code> at the same file on every retry instead). The lock is still right: the launcher checks
+every file's size and SHA-256 against it, whichever revision the files came from. The manual route:</p>
+<ol>
+<li>Find the revision the maintainers name for the pack, with the same files: the model's pack sheet
+   (<code>docs/packs/&lt;model&gt;.md</code> in <code>REXL3/REXL3</code>), the bundle's <code>KNOWN_ISSUES.md</code> or the release notes. If none is named,
+   report the runtime id, repository and revision.</li>
+<li>Download only the files the lock lists for that role, at that revision, with the runtime's own Hugging Face client.</li>
+<li>Point the runtime at them: a site file <code>model_dir</code> for a single-node profile that accepts one, each rank's
+   <code>model_dir</code> for a two-node profile, or, for a profile with a draft pack, the managed cache directory of the locked
+   revision (<code>${XDG_DATA_HOME:-$HOME/.local/share}/rexl3/&lt;runtime_id&gt;/models/&lt;role&gt;/&lt;locked revision&gt;</code>). Then run
+   <code>setup</code>: it hashes every file against the lock before anything is served.</li>
+</ol>
+<p>The commands are in the bundle's own troubleshooting page, section "The locked model revision is gone" (its source is
+<code>runtimes/template-v1/docs/TROUBLESHOOTING.md</code>). The maintainers check every pinned revision daily, so a successor is
+usually named before you hit this.</p>
+<h2 id="the-state-directory">The state directory<a class="headerlink" href="#the-state-directory" title="Permanent link">&para;</a></h2>
+<p>The launcher's records under <code>${XDG_DATA_HOME:-$HOME/.local/share}/rexl3/&lt;runtime-id&gt;/</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>INVALID_CLUSTER_RUN_ID</code>, <code>INVALID_INSTANCE_STATE</code>, <code>UNSAFE_INSTANCE_STATE</code>, <code>UNSAFE_STATE_DIRECTORY</code>, <code>UNSAFE_STATE_FILE</code>, <code>UNSAFE_STATE_FILE_TYPE</code>, <code>UNSAFE_STATE_PATH</code>, <code>UNSAFE_STATE_PERMISSIONS</code>, <code>UNSAFE_STATE_SYMLINK</code>, <code>UNSAFE_STOP_REQUEST</code></td>
+<td>2, 22, 23</td>
+<td>A file or directory in the runtime state directory (${XDG_DATA_HOME:-$HOME/.local/share}/rexl3/<runtime-id>/) is a link, has unsafe permissions or an unexpected type, or holds a record the launcher cannot read.</td>
+<td>Make the state directory and its parents yours alone and not writable by group or others. Do not delete records while a server may run: stop it with the same bundle and profile first, then ./launch.sh reset-state if a record is still invalid.</td>
+</tr>
+<tr>
+<td><code>UNSAFE_STATE_OWNERSHIP_OR_MODE</code></td>
+<td>23</td>
+<td>A state directory is owned by another user or is writable by group or others. The message names it and the chmod.</td>
+<td>Run the launcher as the directory's owner, run the chmod go-w the message gives, or set XDG_DATA_HOME to a directory of your own.</td>
+</tr>
+<tr>
+<td><code>UNSAFE_STATE_PARENT_PERMISSIONS</code></td>
+<td>22</td>
+<td>A parent of the state directory is writable by group or others, so another account could replace it.</td>
+<td>Remove that write access (chmod go-w), or set XDG_DATA_HOME to a directory only you can write.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="start-and-boot">start and boot<a class="headerlink" href="#start-and-boot" title="Permanent link">&para;</a></h2>
+<p>Starting the server and the readiness checks before <code>READY</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>API_HTTP_FAILURE</code>, <code>API_REQUEST_FAILED</code>, <code>INVALID_OR_UNBOUNDED_RESPONSE</code>, <code>MODEL_IDENTITY_MISMATCH</code>, <code>MODEL_IDENTITY_RESPONSE_INVALID</code>, <code>MODEL_LIMIT_INVALID</code>, <code>MODEL_LIMIT_MISMATCH</code>, <code>SMOKE_CHOICES_INVALID</code>, <code>SMOKE_CONTENT_MISMATCH</code>, <code>SMOKE_EMPTY_RESPONSE</code>, <code>SMOKE_IDENTITY_INVALID</code>, <code>SMOKE_NOT_COMPLETE</code>, <code>SMOKE_RESPONSE_INVALID</code>, <code>SMOKE_SSE_AFTER_DONE</code>, <code>SMOKE_SSE_CHOICE_INVALID</code>, <code>SMOKE_SSE_IDENTITY_INVALID</code>, <code>SMOKE_SSE_INCOMPLETE</code>, <code>SMOKE_SSE_NOT_COMPLETE</code>, <code>SMOKE_USAGE_INVALID</code>, <code>SMOKE_USAGE_MISSING</code></td>
+<td>24</td>
+<td>The server started, but its answer to the launcher's readiness checks was wrong: /v1/models named another model or window, or the profile's test chat request (or its streaming twin) failed, came back empty, incomplete or malformed. The launcher stopped the server.</td>
+<td>Read ./launch.sh logs --no-follow for the server's own errors and run ./launch.sh diagnostics. Check that no other program answers on the port. Report it with the diagnostics; do not change the profile.</td>
+</tr>
+<tr>
+<td><code>API_KEY_FILE_MISSING</code></td>
+<td>22</td>
+<td>The site file names an api_key_file that does not exist.</td>
+<td>Create the file, or remove api_key_file from the site file.</td>
+</tr>
+<tr>
+<td><code>API_KEY_REQUIRED</code></td>
+<td>0</td>
+<td>Informational: the server requires an API key. Clients send "Authorization: Bearer <key>" with the key in the named file.</td>
+<td>Give clients the key.</td>
+</tr>
+<tr>
+<td><code>BOOT_WINDOW_REDUCED</code> (warning)</td>
+<td></td>
+<td>The engine booted at a smaller window than the profile's because the memory free at start-up did not hold the whole window (boot-to-fit, Ling-3.1), and reported it in its log. The launcher checked the report against /v1/models and became ready at the granted window. This is a warning; the server is ready.</td>
+<td>Nothing is required to use the granted window. For the profile's whole window, stop the server, free host memory (wait a minute or two after a large job ends) and start again. status and diagnostics show the windows as boot_window_fit.</td>
+</tr>
+<tr>
+<td><code>CHILD_EXITED_BEFORE_READY</code></td>
+<td>24</td>
+<td>The server ended during boot. The message gives its exit code or signal and its last error: lines (for example a memory plan that does not fit).</td>
+<td>Fix what the server names; the launcher has already cleaned up. ./launch.sh logs with the same profile and site shows the whole log. Read quoted lines before sharing them.</td>
+</tr>
+<tr>
+<td><code>GPU_BUSY_OR_IDLE_PROBE_FAILED</code></td>
+<td>22</td>
+<td>The GPU is in use (the message lists up to four processes), or nvidia-smi could not be asked. One server runs per machine.</td>
+<td>Stop that workload with its own tool, then start again. Check the driver with nvidia-smi if it could not be queried.</td>
+</tr>
+<tr>
+<td><code>GPU_LOCK_BUSY</code></td>
+<td>22</td>
+<td>Another REXL3 server or gate on this machine holds the GPU lock.</td>
+<td>Stop it with the launcher or tool that started it, then start again.</td>
+</tr>
+<tr>
+<td><code>INVALID_API_KEY_FILE</code></td>
+<td>22</td>
+<td>The API key file does not hold one line of 16 to 512 visible ASCII characters.</td>
+<td>Write one such line to the file.</td>
+</tr>
+<tr>
+<td><code>MODEL_NOT_VALIDATED</code></td>
+<td>24</td>
+<td>The server reports that the pack it loaded is not validated (or carries a pack warning), so the launcher will not call it ready.</td>
+<td>Use the release's pinned model; for a pack made on this machine, validate it first.</td>
+</tr>
+<tr>
+<td><code>OPERATION_INTERRUPTED</code>, <code>OPERATION_TIMEOUT</code>, <code>RUNTIME_OPERATION_FAILED</code></td>
+<td>24</td>
+<td>A launcher operation was interrupted, ran past its time limit, or failed in a way the launcher has no name for.</td>
+<td>Read ./launch.sh logs --no-follow and run ./launch.sh diagnostics; run the command again.</td>
+</tr>
+<tr>
+<td><code>OWNERSHIP_LOST_BEFORE_READY</code></td>
+<td>24</td>
+<td>The launcher lost its own record of the server (state changed under it) before readiness.</td>
+<td>Run ./launch.sh stop with the same bundle and profile, then start again.</td>
+</tr>
+<tr>
+<td><code>PORT_OCCUPIED_OR_UNAVAILABLE</code></td>
+<td>22</td>
+<td>The profile's port cannot be bound. Two models can pin the same port.</td>
+<td>Find the listener with ss -ltnp, stop it with its own launcher, then start again.</td>
+</tr>
+<tr>
+<td><code>READINESS_TIMEOUT</code></td>
+<td>24</td>
+<td>The server was not ready within the profile's deadline. The message gives the deadline, the launcher's own check of the ranks or of the served model and window if one was still failing, and the server's last lines.</td>
+<td>If the message names a last failed check, look that code up first. Read ./launch.sh logs --no-follow and ./launch.sh diagnostics; let the cleanup finish. Do not change the sealed timeout.</td>
+</tr>
+<tr>
+<td><code>READY</code></td>
+<td>0</td>
+<td>The server answered its health check, listed the expected model and completed the profile's test requests.</td>
+<td>Send requests to the printed address.</td>
+</tr>
+<tr>
+<td><code>RUNTIME_BUSY</code></td>
+<td>22</td>
+<td>Another launcher command for this runtime holds its instance lock (a server is starting or running).</td>
+<td>Use status or stop with the same bundle and profile; wait for a running start to finish.</td>
+</tr>
+<tr>
+<td><code>RUN_AS_NORMAL_USER</code></td>
+<td>2</td>
+<td>start was run as root or with sudo.</td>
+<td>Run it as your normal user. Only the installer uses sudo, for packages.</td>
+</tr>
+<tr>
+<td><code>UNSAFE_API_KEY_FILE</code></td>
+<td>22</td>
+<td>The API key file is a link, or another account can read or write it.</td>
+<td>Make it a regular file owned by you with mode 600 (chmod 600).</td>
+</tr>
+</tbody>
+</table>
+<h2 id="running-http-errors-and-server-events">Running: HTTP errors and server events<a class="headerlink" href="#running-http-errors-and-server-events" title="Permanent link">&para;</a></h2>
+<p>What a client receives, as <code>{"error": {"message", "type", "code", "param"}}</code>, and the server's log events. For HTTP rows the code column is the status.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SERVER_EXITED</code></td>
+<td>24</td>
+<td>The server process ended with a non-zero exit while serving. diagnostics records its exit code.</td>
+<td>Read ./launch.sh logs --no-follow and ./launch.sh diagnostics; the server exits table says what each code means.</td>
+</tr>
+<tr>
+<td><code>SERVER_OWNERSHIP_MISMATCH</code></td>
+<td>22</td>
+<td>The process listening on the port is not the server this launcher started.</td>
+<td>Find the listener with ss -ltnp and stop it with its own tool.</td>
+</tr>
+<tr>
+<td><code>SMOKE_NOT_VERIFIED</code></td>
+<td>24</td>
+<td>The record says ready but the test requests were never confirmed.</td>
+<td>Stop and start again.</td>
+</tr>
+<tr>
+<td><code>client_closed_request</code></td>
+<td>499</td>
+<td>The client closed the connection while the request was being prepared.</td>
+<td>None; this is recorded for the client that left.</td>
+</tr>
+<tr>
+<td><code>context_length_exceeded</code></td>
+<td>400</td>
+<td>The prompt plus the requested output does not fit the served window (max_model_len). The request is refused, not truncated.</td>
+<td>Shorten the prompt or lower max_tokens; read max_model_len from /v1/models.</td>
+</tr>
+<tr>
+<td><code>event=drained</code></td>
+<td>0</td>
+<td>A clean stop: queued requests were refused and running ones finished.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td><code>event=shutdown_flush_timeout</code></td>
+<td>0</td>
+<td>A stop could not flush every open response by the end of the grace; the rest were cut.</td>
+<td>None; clients of cut responses retry.</td>
+</tr>
+<tr>
+<td><code>invalid_api_key</code></td>
+<td>401</td>
+<td>The server was started with an API key and the request had none, a wrong one, another scheme or more than one Authorization header. Health routes need no key.</td>
+<td>Send Authorization: Bearer <key>. OpenAI clients send it when given an API key.</td>
+</tr>
+<tr>
+<td><code>invalid_request_error:400</code></td>
+<td>400</td>
+<td>The request is malformed or names a field or value this server does not serve; error.message names it and error.param the field.</td>
+<td>Read error.message, then remove or correct the field. Unsupported fields are refused by name, never ignored.</td>
+</tr>
+<tr>
+<td><code>invalid_request_error:403</code></td>
+<td>403</td>
+<td>The request's Host header names a host the server does not answer to.</td>
+<td>Use the server's address or localhost, or have the operator start the server with --allowed-host NAME.</td>
+</tr>
+<tr>
+<td><code>invalid_request_error:404</code></td>
+<td>404</td>
+<td>The path is not a route of this server.</td>
+<td>Use a path under /v1 (for example /v1/chat/completions) or a health route.</td>
+</tr>
+<tr>
+<td><code>invalid_request_error:405</code></td>
+<td>405</td>
+<td>The route exists but not for this HTTP method.</td>
+<td>Use POST for generation routes and GET for /v1/models and the health routes.</td>
+</tr>
+<tr>
+<td><code>invalid_request_error:413</code></td>
+<td>413</td>
+<td>The request is larger than a limit: body bytes, tools per request, image bytes or similar. error.message names the limit.</td>
+<td>Send a smaller request.</td>
+</tr>
+<tr>
+<td><code>invalid_request_error:415</code></td>
+<td>415</td>
+<td>The request body was not sent as JSON.</td>
+<td>Send Content-Type: application/json.</td>
+</tr>
+<tr>
+<td><code>model_not_found</code></td>
+<td>404</td>
+<td>The model field names another model than the one served.</td>
+<td>Use the id from GET /v1/models, or leave model out.</td>
+</tr>
+<tr>
+<td><code>request_deadline_too_short</code></td>
+<td>400</td>
+<td>The prompt would take longer to read than the server's request deadline allows.</td>
+<td>Shorten the prompt, or ask the operator for a longer --request-timeout.</td>
+</tr>
+<tr>
+<td><code>request_timeout</code></td>
+<td>504</td>
+<td>The request's deadline (--request-timeout) passed before it finished or was admitted.</td>
+<td>Retry with a shorter prompt or a smaller max_tokens, or send fewer requests at once.</td>
+</tr>
+<tr>
+<td><code>server_error</code></td>
+<td>500, 503</td>
+<td>An internal step failed while preparing or serving the request.</td>
+<td>Retry once; if it repeats, report it with the server log lines around the time.</td>
+</tr>
+<tr>
+<td><code>server_overloaded</code></td>
+<td>429, 503</td>
+<td>All slots are busy and the queue is full (429), or the request waited too long or found no capacity (503). A Retry-After header gives the wait.</td>
+<td>Retry after the Retry-After delay; send fewer requests at once.</td>
+</tr>
+<tr>
+<td><code>server_shutting_down</code></td>
+<td>503</td>
+<td>The server received a stop and no longer admits requests.</td>
+<td>Wait for the restart, then retry.</td>
+</tr>
+<tr>
+<td><code>service_unavailable</code></td>
+<td>503</td>
+<td>The engine is still loading, or it has stopped ("the engine has stopped: <reason>").</td>
+<td>Wait for GET /health/ready to return 200. If the engine stopped, read the server log; the launcher reports the exit.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="stop-status-logs-and-reset-state">stop, status, logs and reset-state<a class="headerlink" href="#stop-status-logs-and-reset-state" title="Permanent link">&para;</a></h2>
+<p>Stopping and inspecting a server.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>INSTANCE_CHANGED_DURING_STOP</code></td>
+<td>22</td>
+<td>The recorded server changed while stop was running.</td>
+<td>Run ./launch.sh status, then stop again.</td>
+</tr>
+<tr>
+<td><code>INSTANCE_PROFILE_OR_RELEASE_MISMATCH</code></td>
+<td>22</td>
+<td>The command used another bundle, profile or site than the one that started the server.</td>
+<td>Use the same bundle, profile and site as start.</td>
+</tr>
+<tr>
+<td><code>INSTANCE_STARTING_RETRY_STOP</code></td>
+<td>22</td>
+<td>A start is still in progress.</td>
+<td>Run stop again after a moment.</td>
+</tr>
+<tr>
+<td><code>INVALID_LOG_OPTIONS</code></td>
+<td>2</td>
+<td>logs was given a --lines value outside 1 to 1000, or options that do not go together.</td>
+<td>Use --lines 1 to 1000 and --no-follow.</td>
+</tr>
+<tr>
+<td><code>NO_OWNED_LOG</code></td>
+<td>24</td>
+<td>No server has been started from this bundle with this profile and site yet.</td>
+<td>A log exists after the first start.</td>
+</tr>
+<tr>
+<td><code>ORPHANED_CLUSTER_REFUSED</code></td>
+<td>22</td>
+<td>A two-node server from an earlier launch is still recorded.</td>
+<td>Run ./launch.sh stop with the original bundle, profile and site; it runs the cluster down for a matching record.</td>
+</tr>
+<tr>
+<td><code>PROCESS_IDENTITY_UNAVAILABLE</code></td>
+<td>22</td>
+<td>The launcher could not read a process's start identity, so it will not signal it.</td>
+<td>Run ./launch.sh status; report it with diagnostics.</td>
+</tr>
+<tr>
+<td><code>PROCESS_SIGNAL_REFUSED</code></td>
+<td>22</td>
+<td>The kernel refused the safe way to signal the server (pidfd).</td>
+<td>Report it with your kernel version and the diagnostics report.</td>
+</tr>
+<tr>
+<td><code>STALE_OR_REUSED_PID_REFUSED</code></td>
+<td>22</td>
+<td>The recorded process is gone or its PID now belongs to another process.</td>
+<td>Do not signal the PID. Use the original bundle and profile; run ./launch.sh reset-state only after checking nothing from this bundle runs.</td>
+</tr>
+<tr>
+<td><code>STATE_RESET</code></td>
+<td>0</td>
+<td>reset-state cleared the launcher's records. Models, logs, the Python environment and your configuration are kept.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td><code>STOPPED</code></td>
+<td>0</td>
+<td>stop finished cleanly, or the server was already stopped.</td>
+<td>None.</td>
+</tr>
+<tr>
+<td><code>STOPPED_FORCED</code></td>
+<td>24</td>
+<td>The server did not finish its graceful stop in time and the launcher killed it (SIGKILL). It has stopped. diagnostics records forced_stop: true and the exit code.</td>
+<td>None needed; report it if it repeats, with diagnostics.</td>
+</tr>
+<tr>
+<td><code>STOP_TIMEOUT</code></td>
+<td>24</td>
+<td>stop could not confirm the server ended in time.</td>
+<td>Run ./launch.sh status; ask the host administrator before stopping anything by hand.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="two-node-profiles">Two-node profiles<a class="headerlink" href="#two-node-profiles" title="Permanent link">&para;</a></h2>
+<p>Site fields of a two-node profile, rank identity checks before launch, and the running group. A rank's own reason code appears after <code>RANK_IDENTITY_FAILED</code> or <code>REMOTE_IDENTITY_REFUSED</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Exit</th>
+<th>What it means</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ACCESS_ACL_MODE_MISMATCH</code>, <code>ACCESS_ACL_VERIFICATION_FAILED</code>, <code>ACCESS_METADATA_CHANGED</code>, <code>AMBIGUOUS_MEMBERSHIP_AUTHORITY</code>, <code>ANCESTOR_CHANGED</code>, <code>FILESYSTEM_VERIFICATION_FAILED</code>, <code>INVALID_ACCESS_ACL</code>, <code>INVALID_MEMBERSHIP_AUTHORITY</code>, <code>INVALID_STATE_NAMESPACE</code>, <code>MEMBERSHIP_AUTHORITY_CHANGED</code>, <code>MEMBERSHIP_AUTHORITY_UNVERIFIABLE</code>, <code>MEMBERSHIP_CHANGED</code>, <code>NONCANONICAL_ABSOLUTE_PATH</code>, <code>NONREGULAR_OR_LINKED_FILE</code>, <code>NSS_MEMBERSHIP_AUTHORITY_MISMATCH</code>, <code>UNKNOWN_GROUP_MEMBERSHIP</code>, <code>UNSAFE_MEMBERSHIP_AUTHORITY</code>, <code>UNSAFE_OWNER</code>, <code>UNSAFE_REMOTE_STATE</code>, <code>UNSAFE_WRITE_ACCESS_ACL</code>, <code>UNSAFE_WRITE_PERMISSIONS</code>, <code>UNSUPPORTED_ACCESS_MECHANISM</code>, <code>UNSUPPORTED_FILESYSTEM</code>, <code>UNSUPPORTED_MEMBERSHIP_AUTHORITY</code></td>
+<td></td>
+<td>A rank refused the files the launcher asked it to check: a path in its model_dir or binary_dir (or a parent) is a link, is writable by another account (by mode, ACL or group membership the rank cannot verify), sits on an unsupported filesystem, or changed during the check. It reaches you inside RANK_IDENTITY_FAILED or REMOTE_IDENTITY_REFUSED. A rank's own refusal: it is shown after RANK_IDENTITY_FAILED, REMOTE_IDENTITY_REFUSED or EXISTING_MODEL_IDENTITY_FAILED, which set the exit code (23).</td>
+<td>On the named rank, give model_dir, binary_dir and their parents a single owner (the launcher user), remove group and other write access and extra ACL entries, and use real directories on a local filesystem. Then run setup again.</td>
+</tr>
+<tr>
+<td><code>CLUSTER_VALIDATE_FAILED</code>, <code>CLUSTER_CHECK_FAILED</code></td>
+<td>24</td>
+<td>Before the group starts, <code>rexl3-cluster validate</code> or <code>check</code> refused the two-node configuration built from the bundle and the site file.</td>
+<td>Read ./launch.sh logs --rank 0 --no-follow for the tool's reason; correct the site file (addresses, fabric_interface, hca, tp_port, paths) and start again.</td>
+</tr>
+<tr>
+<td><code>CLUSTER_CLEANUP_FAILED</code>, <code>CLUSTER_DEGRADED</code>, <code>CLUSTER_LOGS_FAILED</code>, <code>CLUSTER_OPERATION_FAILED</code>, <code>CLUSTER_STATUS_FAILED</code>, <code>CLUSTER_UP_FAILED</code>, <code>MATERIALIZED_CLUSTER_CHANGED</code>, <code>NO_OWNED_CLUSTER</code></td>
+<td>22, 23, 24</td>
+<td>A rexl3-cluster operation on the two-node group failed, or the group stopped being healthy. CLUSTER_DEGRADED means a rank or the leader stopped answering while serving.</td>
+<td>Read ./launch.sh logs --rank 0 --no-follow and --rank 1, and ./launch.sh diagnostics. Stop with ./launch.sh stop and the same site, then start again. Report a repeat with the diagnostics.</td>
+</tr>
+<tr>
+<td><code>CLUSTER_LOG_FOLLOW_UNSUPPORTED</code></td>
+<td>2</td>
+<td>logs --follow is not available for a two-node profile.</td>
+<td>Use --no-follow, repeatedly.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_VERSION_MISMATCH</code>, <code>INVALID_BINARY_NAME</code>, <code>INVALID_NATIVE_VERSION</code>, <code>NATIVE_ARCH_MISMATCH</code></td>
+<td></td>
+<td>A rank's engine binaries or host packages do not match the release: another build, another architecture, or a package version the release does not accept; or the identity check could not run there. A rank's own refusal: it is shown after RANK_IDENTITY_FAILED, REMOTE_IDENTITY_REFUSED or EXISTING_MODEL_IDENTITY_FAILED, which set the exit code (23).</td>
+<td>On that rank, install the engine binaries the approval names (checked by SHA-256) in binary_dir and run ./launch.sh --yes install-deps from the same bundle. Then run setup again on the leader.</td>
+</tr>
+<tr>
+<td><code>DIRECTORY_MISSING</code>, <code>NOT_A_DIRECTORY</code>, <code>SYMBOLIC_LINK_IN_PATH</code></td>
+<td></td>
+<td>A folder is not there, is not a folder, or is reached through a symbolic link, which the launcher never follows: model_dir or binary_dir of the site file, this bundle's own bin folder on a node without binary_dir, or, for a rank, the SSH user's home folder or the run state in it. It is shown after EXISTING_MODEL_IDENTITY_FAILED (model_dir), ENGINE_BINARY_IDENTITY_FAILED (binary_dir on a single node), or RANK_IDENTITY_FAILED or REMOTE_IDENTITY_REFUSED (a rank); those set the exit code (23).</td>
+<td>Correct the folder in the site file, on the named node if there are two. For the engine binaries, leave binary_dir out (two nodes: install the same version at the same path on both), or set it to the real folder and not to the updater's current. If both fields are right, look at the SSH user's home folder on that node: it must be a real folder, and the run state in it goes away when it is deleted while the server runs.</td>
+</tr>
+<tr>
+<td><code>ENGINE_BINARY_MISMATCH</code></td>
+<td></td>
+<td>rexl3-serve or rexl3-cluster is not the file this version's release.lock.json names, most often because the site file's binary_dir still points to an earlier version. It is shown after ENGINE_BINARY_IDENTITY_FAILED on a single node, and after RANK_IDENTITY_FAILED or REMOTE_IDENTITY_REFUSED for a rank; those set the exit code (23).</td>
+<td>Remove binary_dir from the site file, or change it to this version's folder. For two nodes, install the same version on both.</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_VERSION_MISMATCH_ACROSS_RANKS</code></td>
+<td>23</td>
+<td>The two nodes have different versions of the named package.</td>
+<td>Install the same version on both; upgrade or hold the package on both together.</td>
+</tr>
+<tr>
+<td><code>DRIVER_VERSION_MISMATCH_ACROSS_RANKS</code></td>
+<td>23</td>
+<td>The two nodes run different NVIDIA driver builds. Each may be accepted alone; the pair is not.</td>
+<td>Install the same driver build on both nodes.</td>
+</tr>
+<tr>
+<td><code>DUPLICATE_SITE_NODE</code>, <code>EXACT_TWO_SITE_NODES_REQUIRED</code>, <code>INVALID_SITE_ADDRESS</code>, <code>INVALID_SITE_HCA</code>, <code>INVALID_SITE_INTERFACE</code>, <code>INVALID_SITE_NODE_FIELDS</code>, <code>INVALID_SITE_PACK</code>, <code>INVALID_SITE_PORT</code>, <code>INVALID_SSH_USER</code>, <code>PORT_COLLISION</code></td>
+<td>2</td>
+<td>A field of the two-node site file has the wrong form: an address, port, network interface, HCA rail, SSH user or node entry, or the same machine for both nodes, or tp_port equal to the HTTP port.</td>
+<td>Fix the named field in the site file; copy the bundle's site.example.json for the shape. Nothing was started.</td>
+</tr>
+<tr>
+<td><code>EXPLICIT_TWO_NODE_SITE_REQUIRED</code></td>
+<td>2</td>
+<td>A two-node profile was used without --site naming nodes.leader and nodes.follower.</td>
+<td>Copy site.example.json, replace its example values and pass --site FILE.</td>
+</tr>
+<tr>
+<td><code>IDENTITY_PROBE_FAILED</code></td>
+<td></td>
+<td>The identity check could not run its probe on the rank. A rank's own refusal: it is shown after RANK_IDENTITY_FAILED, REMOTE_IDENTITY_REFUSED or EXISTING_MODEL_IDENTITY_FAILED, which set the exit code (23).</td>
+<td>Check the rank's binaries and packages; run setup again.</td>
+</tr>
+<tr>
+<td><code>INVALID_PAYLOAD_PATH</code>, <code>MISSING_MODEL_PAYLOAD</code>, <code>MODEL_INDEX_MISMATCH</code>, <code>PAYLOAD_CHANGED</code>, <code>PAYLOAD_HASH_MISMATCH</code>, <code>PAYLOAD_SIZE_MISMATCH</code>, <code>UNLISTED_MODEL_DIRECTORY</code>, <code>UNLISTED_MODEL_PAYLOAD</code></td>
+<td></td>
+<td>The model copy in a rank's model_dir (or an external single-node model_dir) is not an exact copy of the locked revision: a file is missing, changed, of another size, or not listed in the lock. A .cache/huggingface/ folder left by hf download is tolerated. A rank's own refusal: it is shown after RANK_IDENTITY_FAILED, REMOTE_IDENTITY_REFUSED or EXISTING_MODEL_IDENTITY_FAILED, which set the exit code (23).</td>
+<td>Make model_dir an exact copy of the pinned revision: download the missing files, replace changed ones, remove unlisted files and directories. The launcher never edits that directory.</td>
+</tr>
+<tr>
+<td><code>INVALID_RANK_PID</code>, <code>INVALID_RANK_START</code>, <code>RANK_ENVIRONMENT_MISMATCH</code>, <code>RANK_PROCESS_CHANGED</code>, <code>RANK_SAVED_LIFETIME_MISMATCH</code>, <code>RANK_STATE_CHANGED</code>, <code>WRONG_LEADER_LISTENER</code>, <code>WRONG_RANK_ARGV</code>, <code>WRONG_RANK_PROCESS</code></td>
+<td></td>
+<td>While checking a running two-node server, a rank's process, arguments, environment or listener was not the one this launcher recorded. A rank's own refusal: it is shown after RANK_IDENTITY_FAILED, REMOTE_IDENTITY_REFUSED or EXISTING_MODEL_IDENTITY_FAILED, which set the exit code (23).</td>
+<td>Do not signal anything by hand. Run ./launch.sh status and ./launch.sh stop with the same bundle, profile and site; if a rank still runs a server this launcher did not start, stop it with the tool that started it.</td>
+</tr>
+<tr>
+<td><code>NATIVE_VERSION_MISMATCH_ACROSS_RANKS</code></td>
+<td>23</td>
+<td>The engine binary reads a different CUDA library version on each node.</td>
+<td>Install the same CUDA packages on both nodes.</td>
+</tr>
+<tr>
+<td><code>RANK_IDENTITY_FAILED</code></td>
+<td>23</td>
+<td>A rank failed the identity check before launch. The number is the rank; the code in brackets is the rank's own reason, or one that starts with SSH_ when ssh could not hold a session with it.</td>
+<td>Pre-stage that rank: exact engine binaries, the complete locked model and the locked packages, with SSH trust set up. Fix the reason code (see its entry) and run setup again. There is no remote download or repair.</td>
+</tr>
+<tr>
+<td><code>RANK_IDENTITY_MISMATCH</code></td>
+<td></td>
+<td>A rank's identity reply did not match the request the leader sent (another bundle or an unverified reply). A rank's own refusal: it is shown after RANK_IDENTITY_FAILED, REMOTE_IDENTITY_REFUSED or EXISTING_MODEL_IDENTITY_FAILED, which set the exit code (23).</td>
+<td>Run the same bundle on both nodes, check SSH trust to the rank, and run setup again.</td>
+</tr>
+<tr>
+<td><code>RANK_IDENTITY_RESPONSE_INVALID</code></td>
+<td>23</td>
+<td>A rank's answer to the identity check could not be read.</td>
+<td>Check SSH access to the rank and that it runs the same bundle; run setup again.</td>
+</tr>
+<tr>
+<td><code>REMOTE_HELPER_CHANGED</code></td>
+<td>23</td>
+<td>A rank's engine binaries or host packages do not match the release: another build, another architecture, or a package version the release does not accept; or the identity check could not run there.</td>
+<td>On that rank, install the engine binaries the approval names (checked by SHA-256) in binary_dir and run ./launch.sh --yes install-deps from the same bundle. Then run setup again on the leader.</td>
+</tr>
+<tr>
+<td><code>REMOTE_IDENTITY_REFUSED</code></td>
+<td>23</td>
+<td>The identity helper on a rank refused, with its reason code after the colon.</td>
+<td>Fix the reason code on that rank (see its entry).</td>
+</tr>
+<tr>
+<td><code>SITE_API_KEY_FILES_REQUIRED</code></td>
+<td>2</td>
+<td>A two-node API key needs both api_key_file (the copy on this machine) and nodes.leader.api_key_file (the file on the leader).</td>
+<td>Set both in the site file.</td>
+</tr>
+<tr>
+<td><code>SITE_FABRIC_INTERFACE_PLACEHOLDER</code></td>
+<td>2</td>
+<td>fabric_interface still holds the example value from site.example.json.</td>
+<td>Replace it with your real interface name.</td>
+</tr>
+<tr>
+<td><code>SITE_FABRIC_INTERFACE_REQUIRED</code></td>
+<td>2</td>
+<td>The two-node site file has no fabric_interface.</td>
+<td>Set it to your direct-link network interface.</td>
+</tr>
+<tr>
+<td><code>SITE_HCA_PLACEHOLDER</code></td>
+<td>2</td>
+<td>hca still holds the example values from site.example.json.</td>
+<td>Replace them with your real device:port rails.</td>
+</tr>
+<tr>
+<td><code>SITE_HCA_REQUIRED</code></td>
+<td>2</td>
+<td>The two-node site file has no hca.</td>
+<td>Set one or more device:port rails of your direct link.</td>
+</tr>
+<tr>
+<td><code>SITE_TP_PORT_REQUIRED</code></td>
+<td>2</td>
+<td>The two-node site file has no tp_port.</td>
+<td>Set the port the leader opens for the follower.</td>
+</tr>
+<tr>
+<td><code>SSH_CONNECTION_FAILED</code></td>
+<td></td>
+<td>ssh failed for another reason than the three below, or the connection ended during the check (for example because the node went down). It is shown after RANK_IDENTITY_FAILED, which sets the exit code (23).</td>
+<td>As that account on this machine, <code>ssh -F /dev/null -o BatchMode=yes USER@ADDRESS true</code> with the node's user and address from the site file must end without a word. What it prints is the reason.</td>
+</tr>
+<tr>
+<td><code>SSH_HOST_KEY_NOT_TRUSTED</code></td>
+<td></td>
+<td>This account has no trusted host key for the node, or the node shows another one. It is shown after RANK_IDENTITY_FAILED, which sets the exit code (23).</td>
+<td>Connect once by hand, compare the fingerprint with the one the node itself shows (ssh-keygen -lf on its host key), and accept it only if they match.</td>
+</tr>
+<tr>
+<td><code>SSH_LOGIN_REFUSED</code></td>
+<td></td>
+<td>The node refused the login. The launcher uses this account's default key files in ~/.ssh, not ~/.ssh/config and not an ssh agent. It is shown after RANK_IDENTITY_FAILED, which sets the exit code (23).</td>
+<td>As that account on this machine, <code>ssh -F /dev/null -o BatchMode=yes USER@ADDRESS true</code> with the node's user and address from the site file must end without a word. Add this account's public key to that user's authorized_keys on the node.</td>
+</tr>
+<tr>
+<td><code>SSH_UNREACHABLE</code></td>
+<td></td>
+<td>Nothing answered at the node's address from the site file. It is shown after RANK_IDENTITY_FAILED, which sets the exit code (23).</td>
+<td>Check the address, that the node is up, and that its SSH server runs.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="reporting-a-problem">Reporting a problem<a class="headerlink" href="#reporting-a-problem" title="Permanent link">&para;</a></h2>
+<p>Include the release tag, the bundle asset name and its SHA-256, the profile, the exact command, its exit code and the
+name it printed, and the <code>diagnostics</code> report after you have read it. Name your driver and CUDA package versions when
+<code>doctor</code> printed a <code>..._NOT_YET_QUALIFIED</code> warning. Do not paste raw logs, prompts, credentials or SSH keys.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../single-node/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Single-node setup">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Single-node setup
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../two-node/" class="md-footer__link md-footer__link--next" aria-label="Next: Add a second node">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Add a second node
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

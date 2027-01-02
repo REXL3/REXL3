@@ -1,0 +1,2286 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.">
+      
+      
+      
+        <link rel="canonical" href="https://rexl3.github.io/REXL3/v0.1.7/user/two-node/">
+      
+      
+        <link rel="prev" href="../troubleshooting/">
+      
+      
+        <link rel="next" href="../upgrading/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+    
+    
+      
+        <title>Add a second node - REXL3</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#add-a-second-node" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="REXL3" class="md-header__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            REXL3
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Add a second node
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="REXL3" class="md-nav__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    REXL3
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    REXL3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenAPI document
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/metrics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Models and profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/cluster-transport/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cluster transport
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/licence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Licence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/memory-planning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory planning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/model-families/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model families
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/quantizer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The quantizer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reading-a-receipt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reading a receipt
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Releases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reproducible-builds/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reproducible builds
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/speculation-and-exactness/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculation and exactness
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../choosing-a-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choosing a model and profile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../for-agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    For agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install and doctor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../known-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../launcher/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quantize-to-serve/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantize a checkpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Securing the endpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../single-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Single-node setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#preconditions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preconditions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#1-stage-both-nodes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Stage both nodes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-write-the-site-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Write the site file
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-the-api-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. The API key
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-check-verify-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Check, verify, start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#day-to-day" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Day to day
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#memory-and-the-prefix-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Memory and the prefix cache
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#refusals" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrading/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrading
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_14" >
+        
+          
+          <label class="md-nav__link" for="__nav_4_14" id="__nav_4_14_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Api
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_14_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4_14">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Api
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/chat-completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/errors-and-limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors and limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/other-endpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other endpoints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/thinking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Thinking and effort
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/vision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Images
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#preconditions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preconditions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#1-stage-both-nodes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Stage both nodes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-write-the-site-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Write the site file
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-the-api-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. The API key
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-check-verify-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Check, verify, start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#day-to-day" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Day to day
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#memory-and-the-prefix-cache" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Memory and the prefix cache
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#refusals" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="add-a-second-node">Add a second node<a class="headerlink" href="#add-a-second-node" title="Permanent link">&para;</a></h1>
+<p>A two-node profile splits one model across two GB10 machines with tensor parallelism. One machine is the <strong>leader</strong>: it
+serves the HTTP API. The other is the <strong>follower</strong>: it serves no HTTP. You run the launcher on one machine, the
+<strong>controller</strong>, which reaches both nodes over SSH. The controller can be the leader itself.</p>
+<p>The launcher does not install anything on the nodes and does not download the model to them. You stage both nodes
+first; the launcher then checks each one before it starts the server.</p>
+<h2 id="preconditions">Preconditions<a class="headerlink" href="#preconditions" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Two GB10 machines, each meeting the requirements on the install and doctor page.</li>
+<li>A direct network link between them for the tensor-parallel traffic, with its interface name and RDMA device
+  names on each node. Find them with <code>ip -br link</code> and <code>ibdev2netdev</code> (or <code>rdma link</code>).</li>
+<li>The same versions on both nodes of the NVIDIA driver, the CUDA runtime, cuBLAS and <code>libnccl2</code>. Each node alone may
+  be accepted while the pair is refused (see "Refusals").</li>
+<li>From the controller, non-interactive SSH to each node, as the user named in the site file, with that node's host key
+  already in <code>known_hosts</code>. The launcher uses strict host-key checking and batch mode, with your account's default key
+  files (such as <code>~/.ssh/id_ed25519</code>), not <code>~/.ssh/config</code> and not an SSH agent. If the controller is the leader, it also
+  connects to itself this way. For each node this must end without a word:
+  <code>ssh -F /dev/null -o BatchMode=yes &lt;user&gt;@&lt;address&gt; true</code></li>
+<li>An API key file (see "The API key").</li>
+</ul>
+<h2 id="1-stage-both-nodes">1. Stage both nodes<a class="headerlink" href="#1-stage-both-nodes" title="Permanent link">&para;</a></h2>
+<p>Do this on the leader and on the follower.</p>
+<ol>
+<li><strong>Engine binaries.</strong> Run the same <code>rexl3-update.sh install</code> command, with the same folder, on both nodes and on the
+   controller. Each then has the bundle and its binaries at the same path, and the site file does not name them. Without
+   the updater, put the release's <code>rexl3-serve</code> and <code>rexl3-cluster</code>, checked against the hashes in the approval's
+   <code>engine_binaries</code>, in one directory (the node's <code>binary_dir</code>), with mode 0755.</li>
+<li><strong>Dependencies.</strong> Install the locked packages. In the model's folder on each node, run
+   <code>./launch.sh --yes install-deps</code> and <code>./launch.sh doctor</code>.</li>
+<li><strong>Model.</strong> Put a complete copy of the pinned model in one directory (the node's <code>model_dir</code>): every file the
+   bundle's <code>model.lock.json</code> lists for the profile's model, at the pinned revision. This command, run in the model's
+   folder, downloads exactly those files:</li>
+</ol>
+<div class="highlight"><pre><span></span><code>python3<span class="w"> </span>-c<span class="w"> </span><span class="s1">'import json; p = json.load(open("model.lock.json"))["packs"]["target"]; print("\n".join([p["repo"], "--revision", p["revision"], *p["files"]]))'</span><span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>xargs<span class="w"> </span>-d<span class="w"> </span><span class="s1">'\n'</span><span class="w"> </span>hf<span class="w"> </span>download<span class="w"> </span>--local-dir<span class="w"> </span>/models/&lt;model&gt;
+</code></pre></div>
+<p>Don't download the whole repository: some hold folders the lock does not list, such as <code>encoding/</code> and <code>inference/</code> in
+   the DeepSeek-V4.1 1214 packs and <code>ASSETS/</code> in RED-SNOW, and <code>setup</code> refuses them (<code>UNLISTED_MODEL_DIRECTORY</code>). If you
+   have such a copy, remove those folders. The two nodes may use different paths. They must hold the same bytes.</p>
+<h2 id="2-write-the-site-file">2. Write the site file<a class="headerlink" href="#2-write-the-site-file" title="Permanent link">&para;</a></h2>
+<p>Copy <code>site.example.json</code> from the bundle to a private file outside the bundle, and replace every example value.</p>
+<div class="highlight"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"nodes"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"leader"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"address"</span><span class="p">:</span><span class="w"> </span><span class="s2">"198.51.100.10"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"fabric_address"</span><span class="p">:</span><span class="w"> </span><span class="s2">"198.51.100.10"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"user"</span><span class="p">:</span><span class="w"> </span><span class="s2">"rexl3"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"model_dir"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/models/&lt;model&gt;"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"api_key_file"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/ABSOLUTE/PATH/ON/LEADER/rexl3-api-key"</span>
+<span class="w">    </span><span class="p">},</span>
+<span class="w">    </span><span class="nt">"follower"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"address"</span><span class="p">:</span><span class="w"> </span><span class="s2">"198.51.100.11"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"fabric_address"</span><span class="p">:</span><span class="w"> </span><span class="s2">"198.51.100.11"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"user"</span><span class="p">:</span><span class="w"> </span><span class="s2">"rexl3"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"model_dir"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/models/&lt;model&gt;"</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"http_port"</span><span class="p">:</span><span class="w"> </span><span class="mi">8940</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"tp_port"</span><span class="p">:</span><span class="w"> </span><span class="mi">29600</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"fabric_interface"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;interface&gt;"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"hca"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"&lt;device&gt;:1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"&lt;device&gt;:1"</span><span class="p">],</span>
+<span class="w">  </span><span class="nt">"api_key_file"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/ABSOLUTE/PATH/ON/CONTROLLER/rexl3-api-key"</span>
+<span class="p">}</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Required</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>nodes.leader</code>, <code>nodes.follower</code></td>
+<td>yes</td>
+<td>Exactly these two nodes</td>
+</tr>
+<tr>
+<td><code>.address</code></td>
+<td>yes</td>
+<td>The node's IPv4 address. The controller connects here over SSH, and the leader's HTTP API binds here</td>
+</tr>
+<tr>
+<td><code>.fabric_address</code></td>
+<td>yes</td>
+<td>The node's IPv4 address on the tensor-parallel link. The follower reaches the leader at this address</td>
+</tr>
+<tr>
+<td><code>.user</code></td>
+<td>yes</td>
+<td>The SSH user on that node</td>
+</tr>
+<tr>
+<td><code>.model_dir</code></td>
+<td>yes</td>
+<td>Absolute path of the staged model on that node</td>
+</tr>
+<tr>
+<td><code>.binary_dir</code></td>
+<td>no</td>
+<td>Absolute path of <code>rexl3-serve</code> and <code>rexl3-cluster</code> on that node. Without it, the node has this bundle at the same path as the controller. If you name it, change it after every update: the binaries of another version are refused</td>
+</tr>
+<tr>
+<td><code>nodes.leader.api_key_file</code></td>
+<td>with <code>api_key_file</code></td>
+<td>Absolute path of the key file on the leader</td>
+</tr>
+<tr>
+<td><code>http_port</code></td>
+<td>no</td>
+<td>The HTTP port, in place of the profile's</td>
+</tr>
+<tr>
+<td><code>tp_port</code></td>
+<td>yes</td>
+<td>The leader's port for the follower's connection. Must differ from <code>http_port</code></td>
+</tr>
+<tr>
+<td><code>fabric_interface</code></td>
+<td>yes</td>
+<td>The network interface of the tensor-parallel link, the same name on both nodes</td>
+</tr>
+<tr>
+<td><code>hca</code></td>
+<td>yes</td>
+<td>One or more RDMA <code>device:port</code> rails, for example <code>["&lt;device&gt;:1"]</code>; list every rail to use</td>
+</tr>
+<tr>
+<td><code>api_key_file</code></td>
+<td>see below</td>
+<td>Absolute path of the key file on the controller</td>
+</tr>
+<tr>
+<td><code>log_requests</code></td>
+<td>no</td>
+<td><code>true</code> for one line in the leader's server log when a request ends: how it ended, token counts and times, never its text (<code>./launch.sh logs --rank 0</code>; the API page describes the line under "The request log")</td>
+</tr>
+<tr>
+<td><code>pack</code></td>
+<td>no</td>
+<td>Which locked model role to use; leave it out to use the profile's own</td>
+</tr>
+</tbody>
+</table>
+<p>Pass the file with <code>--site</code> to every command for this server, and keep it the same while the server runs.</p>
+<h2 id="3-the-api-key">3. The API key<a class="headerlink" href="#3-the-api-key" title="Permanent link">&para;</a></h2>
+<p>The leader's HTTP API listens on the leader's <code>address</code> from the site file, not on the profile's loopback default; a
+two-node site has no <code>http_host</code> field. That address is normally one other machines can reach, and <code>rexl3-serve</code> does
+not start on such an address without an API key. It refuses with:</p>
+<div class="highlight"><pre><span></span><code>--host &lt;address&gt; is reachable from other machines and no API key is set: start with --api-key-file PATH (a file only you can read, holding one line of 16 or more characters), or pass --allow-keyless-network-bind to serve everyone who can reach the port
+</code></pre></div>
+<p>and <code>start</code> reports <code>CHILD_EXITED_BEFORE_READY</code> with that line. Of the two ways the message names, the site file's
+<code>api_key_file</code> is the supported one: the two-node profiles do not pass <code>--allow-keyless-network-bind</code>, and a site file
+cannot add it. Only a leader <code>address</code> that is a loopback address needs no key.</p>
+<p>This follows from the launcher and the server code; it has not yet been run on a two-node pair for this release.</p>
+<p>The same key is needed in two places: on the leader, where the server reads it, and on the controller, which sends it
+with its own readiness and test requests.</p>
+<ol>
+<li>On the leader, as the leader's SSH user, make the key file:</li>
+</ol>
+<div class="highlight"><pre><span></span><code><span class="o">(</span><span class="nb">umask</span><span class="w"> </span><span class="m">077</span><span class="p">;</span><span class="w"> </span>python3<span class="w"> </span>-c<span class="w"> </span><span class="s1">'import secrets; print(secrets.token_urlsafe(32))'</span><span class="w"> </span>&gt;<span class="w"> </span><span class="s2">"</span><span class="nv">$HOME</span><span class="s2">/rexl3-api-key"</span><span class="o">)</span>
+</code></pre></div>
+<ol>
+<li>Copy it to the controller without loosening it:</li>
+</ol>
+<div class="highlight"><pre><span></span><code><span class="o">(</span><span class="nb">umask</span><span class="w"> </span><span class="m">077</span><span class="p">;</span><span class="w"> </span>ssh<span class="w"> </span>&lt;user&gt;@&lt;leader-address&gt;<span class="w"> </span><span class="s1">'cat "$HOME/rexl3-api-key"'</span><span class="w"> </span>&gt;<span class="w"> </span><span class="s2">"</span><span class="nv">$HOME</span><span class="s2">/rexl3-api-key"</span><span class="o">)</span>
+</code></pre></div>
+<p>If the controller is the leader and the same account, one file serves both.</p>
+<ol>
+<li>Name both in the site file: <code>api_key_file</code> (on the controller) and <code>nodes.leader.api_key_file</code> (on the leader).
+   Naming only one is refused with <code>SITE_API_KEY_FILES_REQUIRED</code>.</li>
+</ol>
+<p>The file rules and the client side are on the single-node setup page, under "Require an API key".</p>
+<h2 id="4-check-verify-start">4. Check, verify, start<a class="headerlink" href="#4-check-verify-start" title="Permanent link">&para;</a></h2>
+<p>From the bundle directory on the controller:</p>
+<div class="highlight"><pre><span></span><code><span class="nv">SITE</span><span class="o">=</span><span class="s2">"</span><span class="nv">$HOME</span><span class="s2">/rexl3-two-node-site.json"</span>
+./launch.sh<span class="w"> </span>print-command<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span><span class="w">       </span><span class="c1"># resolves the configuration; contacts no node</span>
+./launch.sh<span class="w"> </span>--yes<span class="w"> </span>setup<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span><span class="w">         </span><span class="c1"># installs on the controller, checks both nodes</span>
+./launch.sh<span class="w"> </span>verify<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span><span class="w">              </span><span class="c1"># checks both nodes again</span>
+./launch.sh<span class="w"> </span>--yes<span class="w"> </span>start<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span><span class="w">         </span><span class="c1"># foreground until READY</span>
+</code></pre></div>
+<p><code>setup</code> and <code>verify</code> connect to both nodes over SSH at the same time and check, read-only: the engine binaries against the
+release, the complete model payload, the installed dependency versions, and that both nodes run the same versions. They print
+<code>SETUP_VERIFIED</code> and <code>BUNDLE_AND_MODELS_VERIFIED</code>. <code>--accept-model-download</code> does not download anything to the nodes.</p>
+<p><code>start</code> checks both nodes again, starts both ranks, and prints <code>READY: http://&lt;leader-address&gt;:&lt;port&gt;</code> when the server
+answered its checks, then <code>API_KEY_REQUIRED</code>.</p>
+<div class="highlight"><pre><span></span><code>curl<span class="w"> </span>-s<span class="w"> </span>http://&lt;leader-address&gt;:&lt;port&gt;/v1/models<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer </span><span class="k">$(</span>cat<span class="w"> </span><span class="s2">"</span><span class="nv">$HOME</span><span class="s2">/rexl3-api-key"</span><span class="k">)</span><span class="s2">"</span>
+</code></pre></div>
+<h2 id="day-to-day">Day to day<a class="headerlink" href="#day-to-day" title="Permanent link">&para;</a></h2>
+<p>Use the same bundle, profile and site file as <code>start</code>:</p>
+<div class="highlight"><pre><span></span><code>./launch.sh<span class="w"> </span>status<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span>
+./launch.sh<span class="w"> </span>logs<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span><span class="w"> </span>--rank<span class="w"> </span><span class="m">0</span><span class="w"> </span>--lines<span class="w"> </span><span class="m">80</span><span class="w"> </span>--no-follow<span class="w">    </span><span class="c1"># --rank 1 for the follower</span>
+./launch.sh<span class="w"> </span>stop<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span>
+./launch.sh<span class="w"> </span>diagnostics<span class="w"> </span>--profile<span class="w"> </span>&lt;tp2-profile&gt;<span class="w"> </span>--site<span class="w"> </span><span class="s2">"</span><span class="nv">$SITE</span><span class="s2">"</span>
+</code></pre></div>
+<p>Logs of a two-node server are read per rank and do not follow (<code>CLUSTER_LOG_FOLLOW_UNSUPPORTED</code>): run the command
+again for new lines.</p>
+<p>To upgrade a driver or package, stop the server and upgrade both nodes to the same version before you start again.</p>
+<h2 id="memory-and-the-prefix-cache">Memory and the prefix cache<a class="headerlink" href="#memory-and-the-prefix-cache" title="Permanent link">&para;</a></h2>
+<p>Both ranks take the same memory and cache options, pinned by the profile (only the rank flags differ). The GLM-5.3-Flash and RED-SNOW-5.3-Flash two-node
+profiles run <code>--prefix-cache pool</code>: cache entries live in the KV pool's idle pages and last until a request needs those pages.
+Of the two-node models GLM-5.3-Flash and RED-SNOW-5.3-Flash take that option at one slot only, and NemoChonk at any slot count. DeepSeek-V4.1
+refuses it by name, and refuses <code>--kv-tokens</code> too, since it sizes its own pool. The single-node setup page, under "Memory and the prefix cache", and the
+<a href="../../technical/memory-planning/">memory planning page</a> have the details.</p>
+<h2 id="refusals">Refusals<a class="headerlink" href="#refusals" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Refusal</th>
+<th>Cause</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>EXPLICIT_TWO_NODE_SITE_REQUIRED</code></td>
+<td>No <code>--site</code>, or a site without <code>nodes</code></td>
+<td>Write the site file (step 2) and pass it with <code>--site</code></td>
+</tr>
+<tr>
+<td><code>EXACT_TWO_SITE_NODES_REQUIRED</code></td>
+<td><code>nodes</code> is not exactly <code>leader</code> and <code>follower</code></td>
+<td>Name exactly those two</td>
+</tr>
+<tr>
+<td><code>INVALID_SITE_NODE_FIELDS</code></td>
+<td>A node lacks a required field or has an unknown one</td>
+<td>Give each node <code>address</code>, <code>fabric_address</code>, <code>user</code>, <code>model_dir</code>, and <code>binary_dir</code> where needed; only the leader may add <code>api_key_file</code></td>
+</tr>
+<tr>
+<td><code>INVALID_SITE_ADDRESS</code></td>
+<td>An address is not a literal IPv4 address, or is <code>0.0.0.0</code> or multicast</td>
+<td>Use each node's IPv4 address</td>
+</tr>
+<tr>
+<td><code>DUPLICATE_SITE_NODE</code></td>
+<td>Both nodes have the same <code>address</code></td>
+<td>Use the two machines' addresses</td>
+</tr>
+<tr>
+<td><code>INVALID_SSH_USER</code></td>
+<td>The user name has characters a Linux user name cannot have</td>
+<td>Use the node's login name</td>
+</tr>
+<tr>
+<td><code>SITE_TP_PORT_REQUIRED</code>, <code>SITE_FABRIC_INTERFACE_REQUIRED</code>, <code>SITE_HCA_REQUIRED</code></td>
+<td>A network field is missing</td>
+<td>Add <code>tp_port</code>, <code>fabric_interface</code> and <code>hca</code></td>
+</tr>
+<tr>
+<td><code>SITE_FABRIC_INTERFACE_PLACEHOLDER</code>, <code>SITE_HCA_PLACEHOLDER</code></td>
+<td>The <code>REPLACE_WITH_...</code> example names are still there</td>
+<td>Put your interface and device names in</td>
+</tr>
+<tr>
+<td><code>INVALID_SITE_INTERFACE</code>, <code>INVALID_SITE_HCA</code>, <code>INVALID_SITE_PORT</code>, <code>INVALID_SITE_LOG_REQUESTS</code></td>
+<td>A value of the wrong form</td>
+<td>An interface name of up to 32 characters; rails as <code>device:port</code>, no duplicates; ports 1 to 65535; <code>log_requests</code> is <code>true</code> or <code>false</code></td>
+</tr>
+<tr>
+<td><code>PORT_COLLISION</code></td>
+<td><code>tp_port</code> equals <code>http_port</code></td>
+<td>Use two different ports</td>
+</tr>
+<tr>
+<td><code>SITE_API_KEY_FILES_REQUIRED</code></td>
+<td>Only one of <code>api_key_file</code> and <code>nodes.leader.api_key_file</code></td>
+<td>Name both (step 3)</td>
+</tr>
+<tr>
+<td><code>RANK_IDENTITY_FAILED: &lt;rank&gt; (&lt;CODE&gt;)</code></td>
+<td>The check of rank <code>&lt;rank&gt;</code> (0 is the leader, 1 the follower) failed; <code>&lt;CODE&gt;</code> is that node's own reason</td>
+<td>See the next table</td>
+</tr>
+<tr>
+<td><code>RANK_IDENTITY_RESPONSE_INVALID</code></td>
+<td>A node's answer could not be read</td>
+<td>Check that the node runs the same release, and that its SSH login prints nothing extra</td>
+</tr>
+<tr>
+<td><code>DRIVER_VERSION_MISMATCH_ACROSS_RANKS</code>, <code>DEPENDENCY_VERSION_MISMATCH_ACROSS_RANKS</code>, <code>NATIVE_VERSION_MISMATCH_ACROSS_RANKS</code></td>
+<td>The nodes differ in driver, a locked package, or a CUDA library the engine loads</td>
+<td>Install the same version on both nodes</td>
+</tr>
+<tr>
+<td><code>ORPHANED_CLUSTER_REFUSED</code></td>
+<td>A two-node server from an earlier launch is still recorded as active</td>
+<td>Run <code>stop</code> with the original bundle, profile and site, then <code>start</code> again</td>
+</tr>
+<tr>
+<td><code>CHILD_EXITED_BEFORE_READY</code> naming <code>no API key is set</code></td>
+<td>No API key in the site file</td>
+<td>Add the key (step 3)</td>
+</tr>
+</tbody>
+</table>
+<p>Common <code>&lt;CODE&gt;</code> values after <code>RANK_IDENTITY_FAILED</code>:</p>
+<table>
+<thead>
+<tr>
+<th><code>&lt;CODE&gt;</code></th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SSH_LOGIN_REFUSED</code></td>
+<td>The node refused the login. Add your account's public key to that user's <code>~/.ssh/authorized_keys</code> on the node; a key that only <code>~/.ssh/config</code> or an agent names is not used (see "Preconditions")</td>
+</tr>
+<tr>
+<td><code>SSH_HOST_KEY_NOT_TRUSTED</code></td>
+<td>Your account has no trusted host key for the node, or another one than it shows. Connect once by hand, compare the key's fingerprint with the node's own, and accept it only if they match</td>
+</tr>
+<tr>
+<td><code>SSH_UNREACHABLE</code></td>
+<td>Nothing answered at the node's <code>address</code>: check the address, that the node is up, and that its SSH server runs</td>
+</tr>
+<tr>
+<td><code>SSH_CONNECTION_FAILED</code></td>
+<td>The connection failed or ended for another reason, for example because the node went down during the check. The command under "Preconditions" shows SSH's own message</td>
+</tr>
+<tr>
+<td><code>UNLISTED_MODEL_DIRECTORY</code>, <code>UNLISTED_MODEL_PAYLOAD</code></td>
+<td>An extra directory or file in that node's <code>model_dir</code>. <code>.cache/huggingface/</code> left by <code>hf download --local-dir</code> is tolerated; remove anything else</td>
+</tr>
+<tr>
+<td><code>MISSING_MODEL_PAYLOAD</code>, <code>PAYLOAD_SIZE_MISMATCH</code>, <code>PAYLOAD_HASH_MISMATCH</code>, <code>MODEL_INDEX_MISMATCH</code>, <code>MODEL_FINGERPRINT_MISMATCH</code></td>
+<td>The staged model is incomplete or another revision. Stage it again at the pinned revision</td>
+</tr>
+<tr>
+<td><code>DIRECTORY_MISSING</code>, <code>NOT_A_DIRECTORY</code>, <code>SYMBOLIC_LINK_IN_PATH</code></td>
+<td>A folder is not there on that node, or its path goes through a symbolic link, such as the updater's <code>current</code>. Install the same version at the same path on both nodes and remove <code>binary_dir</code>, or name the real folder</td>
+</tr>
+<tr>
+<td><code>ENGINE_BINARY_MISMATCH</code></td>
+<td><code>rexl3-serve</code> or <code>rexl3-cluster</code> on that node is of another version. Install the same version on both nodes; if the site file names <code>binary_dir</code>, remove it or change it to the new version's folder</td>
+</tr>
+<tr>
+<td><code>NATIVE_VERSION_MISMATCH</code>, <code>NATIVE_ARCH_MISMATCH</code></td>
+<td>The binary in <code>binary_dir</code> is not the release's, or the node's CUDA libraries do not match it</td>
+</tr>
+<tr>
+<td><code>DEPENDENCY_MISSING</code>, <code>DEPENDENCY_VERSION_MISMATCH</code></td>
+<td>A locked package is missing or at a refused version on that node. Install it there</td>
+</tr>
+<tr>
+<td><code>NONREGULAR_OR_LINKED_FILE</code>, <code>UNSAFE_OWNER</code>, <code>UNSAFE_WRITE_PERMISSIONS</code></td>
+<td>A link in place of a file, or a staged file or directory another account could change. Make them owned by the SSH user and not writable by others</td>
+</tr>
+</tbody>
+</table>
+<p>The launcher never changes a node to make a check pass. Fix the node, then run <code>verify</code> again.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../troubleshooting/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Troubleshooting">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Troubleshooting
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../upgrading/" class="md-footer__link md-footer__link--next" aria-label="Next: Upgrading">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Upgrading
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

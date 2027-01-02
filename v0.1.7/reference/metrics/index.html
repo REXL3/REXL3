@@ -1,0 +1,3414 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.">
+      
+      
+      
+        <link rel="canonical" href="https://rexl3.github.io/REXL3/v0.1.7/reference/metrics/">
+      
+      
+        <link rel="prev" href="../api/">
+      
+      
+        <link rel="next" href="../models/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+    
+    
+      
+        <title>Metrics - REXL3</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#metrics" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="REXL3" class="md-header__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            REXL3
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Metrics
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="REXL3" class="md-nav__button md-logo" aria-label="REXL3" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    REXL3
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/REXL3/REXL3" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    REXL3/REXL3
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    REXL3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OpenAPI document
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metrics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcgraph_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/graph_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrchttprs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/http.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcobservabilityrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/observability.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcprefix_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/prefix_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcspec_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/spec_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcstructuredrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/structured.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrctp_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/tp_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-router-cratesroutersrchandlersrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-router: crates/router/src/handlers.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#inputs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inputs
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Models and profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/cluster-transport/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cluster transport
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/licence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Licence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/memory-planning/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory planning
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/model-families/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model families
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/quantizer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The quantizer
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reading-a-receipt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reading a receipt
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Releases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/reproducible-builds/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reproducible builds
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../technical/speculation-and-exactness/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Speculation and exactness
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/choosing-a-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Choosing a model and profile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/for-agents/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    For agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install and doctor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/known-issues/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Known issues
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/launcher/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Launcher command reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/quantize-to-serve/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quantize a checkpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Securing the endpoint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/single-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Single-node setup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/two-node/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Add a second node
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/upgrading/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Upgrading
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4_14" >
+        
+          
+          <label class="md-nav__link" for="__nav_4_14" id="__nav_4_14_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Api
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_4_14_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4_14">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Api
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/chat-completions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chat completions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/errors-and-limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Errors and limits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/other-endpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other endpoints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/prefix-cache/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prefix cache
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/thinking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Thinking and effort
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user/api/vision/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Images
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcgraph_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/graph_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrchttprs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/http.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcobservabilityrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/observability.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcprefix_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/prefix_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcspec_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/spec_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrcstructuredrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/structured.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-serve-cratesserversrctp_metricsrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-serve: crates/server/src/tp_metrics.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rexl3-router-cratesroutersrchandlersrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        rexl3-router: crates/router/src/handlers.rs
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#inputs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Inputs
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="metrics">Metrics<a class="headerlink" href="#metrics" title="Permanent link">&para;</a></h1>
+<!-- Generated by tools/gen_metrics.py from the Rust sources listed below. Do not edit by hand. -->
+
+<p>Generated from the sources that write <code>/metrics</code> (input digest <code>5beba6aee5fc</code>). The same
+data is in <code>metrics.json</code> beside this page. The help text is quoted as the code writes it.</p>
+<p>187 metric families: 20 from <code>rexl3-router</code>, 167 from <code>rexl3-serve</code>.</p>
+<p>How to read the tables:</p>
+<ul>
+<li>The format is the Prometheus text format, version 0.0.4. A histogram is one family: its series are
+  <code>&lt;name&gt;_bucket{le=...}</code>, <code>&lt;name&gt;_sum</code> and <code>&lt;name&gt;_count</code>, and <code>le</code> is not listed as a label.</li>
+<li><code>Labels</code> lists the label keys. A family whose labels come from a list the code builds at run time names
+  that source instead.</li>
+<li><code>Only when</code> is the code condition around the family inside the function that writes it. Empty means the
+  family is always written when that function runs. Some functions run only in some servers; see each section.</li>
+<li><code>rexl3-router</code> also re-serves every backend's series on its own <code>/metrics</code>: each name gets the prefix
+  <code>rexl3_router_</code> (so <code>rexl3_ready</code> becomes <code>rexl3_router_rexl3_ready</code>) and a <code>backend</code> label, without the
+  backend's <code># HELP</code> and <code># TYPE</code> lines. <code>?scope=router</code> leaves them out. They are not listed again here.</li>
+</ul>
+<h2 id="rexl3-serve-cratesserversrcgraph_metricsrs"><code>rexl3-serve</code>: <code>crates/server/src/graph_metrics.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrcgraph_metricsrs" title="Permanent link">&para;</a></h2>
+<p><code>/metrics</code> text for a backend's CUDA-graph cache (<code>gb_engine::GraphCounters</code>): replays (hits), eager windows and captures (misses), evictions, failed captures, capture time, and the draft head's own cache. Emitted only when the engine reports a graph cache, so a backend without one (the mock, a CPU family) serves exactly the text it served before.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_draft_graph_cache_captures_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Draft-head calls captured into a graph.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_draft_graph_cache_eager_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Draft-head calls that ran eagerly.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_draft_graph_cache_replays_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Draft-head calls that replayed a captured graph.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_graph_cache_capture_failures_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Captures that failed; the shape then runs eagerly.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_graph_cache_capture_seconds_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Time spent capturing graphs.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_graph_cache_captures_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Windows captured into a CUDA graph (a miss on the second sighting).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_graph_cache_eager_windows_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Windows that ran eagerly (a first sighting, a shape marked eager, a failed capture).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_graph_cache_evictions_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Captured graphs destroyed to stay under the cache's limit (least recently used first).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_graph_cache_replays_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Windows that replayed a captured CUDA graph (hits).</td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-serve-cratesserversrchttprs"><code>rexl3-serve</code>: <code>crates/server/src/http.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrchttprs" title="Permanent link">&para;</a></h2>
+<p>The HTTP surface: chat completions, plain completions, a render endpoint for exact prompt tokens, models, health and Prometheus-style metrics. Streaming uses server-sent events.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_active_sequences</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Sequences decoding.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_background_done_bytes_total</code></td>
+<td>counter</td>
+<td><code>task</code></td>
+<td>Bytes a background task after ready has processed (the n-gram table warm: bytes read into the page cache).</td>
+<td><code>!background.is_empty()</code></td>
+</tr>
+<tr>
+<td><code>rexl3_background_total_bytes</code></td>
+<td>gauge</td>
+<td><code>task</code></td>
+<td>Bytes a background task after ready processes in all (done equals this when it completed).</td>
+<td><code>!background.is_empty()</code></td>
+</tr>
+<tr>
+<td><code>rexl3_boot_phase_gib</code></td>
+<td>gauge</td>
+<td><code>phase</code></td>
+<td>GiB made resident by each boot phase that has a size.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_boot_phase_seconds</code></td>
+<td>gauge</td>
+<td><code>phase</code></td>
+<td>Seconds from process start to each boot phase.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_build_info</code></td>
+<td>gauge</td>
+<td><code>commit</code>, <code>cublas</code>, <code>cuda_arch</code>, <code>cuda_driver</code>, <code>cudart</code>, <code>kernel_hash</code>, <code>nvcc</code>, <code>system_fingerprint</code>, <code>version</code></td>
+<td>Build identity (labels); always 1.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_cache_config_info</code></td>
+<td>gauge</td>
+<td><code>configured_max_model_len</code>, <code>kv_cache_size_tokens</code></td>
+<td>The per-request limit as a kv_cache_size_tokens label and the configured window; always 1.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_completion_tokens_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Tokens produced in real engine token batches; not SSE events or delivered client tokens.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_configured_max_model_len</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>The context window as configured (--max-model-len).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_decision_prompt_tokens_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Prompt tokens admitted to native score jobs.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_decisions_cached_tokens_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Prefix tokens reused by completed native score jobs.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_decisions_total</code></td>
+<td>counter</td>
+<td><code>status</code></td>
+<td>Decision question score jobs by terminal/admission status (not HTTP request count).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_engine_heartbeat_age_seconds</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Age of last safe engine progress, with phase-specific readiness budgets.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_engine_info</code></td>
+<td>gauge</td>
+<td>from <code>gb_engine::boot::facts()</code></td>
+<td>Pack fingerprints, validation and KV plan (labels); always 1.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_engine_state</code></td>
+<td>gauge</td>
+<td><code>state</code></td>
+<td>Engine state, one series per state, 1 for the current one (loading, ok, draining, degraded, failed).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_failed_sequences_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Sequences the engine failed (a bad row, a prefill error, a failed step).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_image_fetch_total</code></td>
+<td>counter</td>
+<td><code>result</code></td>
+<td>Remote image fetch results.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_gate_rejected_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Image preparation admission refusals.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_gate_wait_count</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Image preparation admission attempts.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_gate_wait_max_seconds</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Maximum image preparation gate wait seconds.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_preparation_bytes</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>CPU preparation byte credits held by workers.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_preparation_cancelled_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Blocking image jobs cooperatively stopped after cancellation.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_preparation_jobs</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Admitted image preparation jobs including bounded waiters.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_preparation_timeout_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Image preparation hard deadline expirations.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_image_retained_bytes</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Image input byte credits including queued work.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_images_processed_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Successfully encoded images.</td>
+<td><code>let Some(v) = &amp;s.vision</code></td>
+</tr>
+<tr>
+<td><code>rexl3_load_stage_bytes</code></td>
+<td>gauge</td>
+<td><code>component</code>, <code>stage</code></td>
+<td>Bytes each weight-loader stage moved or converted.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_load_stage_calls</code></td>
+<td>gauge</td>
+<td><code>component</code>, <code>stage</code></td>
+<td>Calls each weight-loader stage made.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_load_stage_seconds</code></td>
+<td>gauge</td>
+<td><code>component</code>, <code>stage</code></td>
+<td>Seconds the weight loader spent in each stage (read, convert, malloc, memcpy, memset, wait, pin) per component (scan, target, draft, vision, engine). Summed over loader threads: equals wall time while one thread loads, more when several do.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_max_model_len</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Longest prompt plus generation one request may hold: the smaller of the configured window and the KV pool the plan allocated.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_penalty_full_row_fallbacks_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Penalised rows whose top candidates could not be proven to hold the answer, recomputed exactly from the full logits row.</td>
+<td><code>p.rows &gt; 0</code></td>
+</tr>
+<tr>
+<td><code>rexl3_penalty_rows_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Rows sampled with sampling penalties.</td>
+<td><code>p.rows &gt; 0</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefilling_sequences</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Admitted sequences whose prompt is still being prefilled.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_prompt_tokens_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Full prompt tokens of admitted requests, including cached prefixes; not actual prefill work.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_queue_depth</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Requests waiting for a free slot.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_queue_timeouts_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests answered 503 after waiting longer than --queue-timeout.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_ready</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>1 while the engine is up and healthy (what /health reports).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_reasoning_info</code></td>
+<td>gauge</td>
+<td><code>budget</code>, <code>close</code>, <code>controls</code>, <code>default_thinking</code>, <code>levels</code>, <code>reasons</code>, <code>source</code>, <code>verdict</code></td>
+<td>The model's reasoning capabilities as checked at load (labels); always 1.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_request_deadline_refusals_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests refused at once because even a lower bound on their prefill exceeded their deadline.</td>
+<td><code>g(&amp;m.deadline_refusals) &gt; 0</code></td>
+</tr>
+<tr>
+<td><code>rexl3_request_timeouts_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>End-to-end request deadlines expired.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_requests_cancelled_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Engine cancellations before normal engine completion, including client departures and server stop-string cuts; not server failures.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_requests_queue_full_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests refused with 429 because the queue was full.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_requests_rejected_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests that never ran, counted once each: queue full, can never fit, malformed, server shutting down, queue timeout.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_requests_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests admitted.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_accepted_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Draft tokens accepted, accumulated when requests finish.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_drafted_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Draft tokens proposed, accumulated when requests finish.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_rounds_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Verify rounds of finished requests.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_step_errors_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Engine rounds that returned an error.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_stream_failures_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Terminal bounded-stream producer failures (not HTTP header success).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_uncapped_full_row_reads_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Uncapped rows sampled from the full logits row read back from the device.</td>
+<td><code>p.uncapped_rows &gt; 0</code></td>
+</tr>
+<tr>
+<td><code>rexl3_uncapped_rows_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Rows sampled with no top_k cutoff (uncapped_top_k).</td>
+<td><code>p.uncapped_rows &gt; 0</code></td>
+</tr>
+<tr>
+<td><code>rexl3_uncapped_widened_rows_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Uncapped rows answered from the top candidates with more tokens kept than the capped top_k keeps.</td>
+<td><code>p.uncapped_rows &gt; 0</code></td>
+</tr>
+<tr>
+<td><code>rexl3_uptime_seconds</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Seconds since the process started.</td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-serve-cratesserversrcobservabilityrs"><code>rexl3-serve</code>: <code>crates/server/src/observability.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrcobservabilityrs" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_admission_bytes_capacity</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Engine admission byte capacity.</td>
+<td><code>let Some((used, total)) = *self.admission_bytes.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_admission_bytes_used</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Admission bytes reserved including pinned cache; not allocator-measured GPU memory.</td>
+<td><code>let Some((used, total)) = *self.admission_bytes.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_admission_kv_wait_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Admission passes that deferred the queued head request for lack of KV memory; a request waiting through N passes adds N.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_engine_prefill_slice_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>Wall time of engine steps begun with prefilling sequences; can include concurrent decode work, not whole request prefill.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_engine_snapshot_age_seconds</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Age of last post-step engine snapshot; unchanged while idle or inside a long prefill slice.</td>
+<td><code>let Some(at) = *self.snapshot_at.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_engine_submit_ttft_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>Immediately before engine submit to first engine token batch observed by decoder; includes inbox/queue/prefill, not SSE flush.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_http_headers_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>HTTP entry to response header creation, all routes; for streaming excludes terminal body duration.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_http_requests_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests entered HTTP middleware, including malformed bodies and unknown routes; not engine admissions.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_http_responses_total</code></td>
+<td>counter</td>
+<td><code>code</code></td>
+<td>HTTP response headers returned once by fixed status code, all routes; HTTP 200 is not stream success.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_http_route_responses_total</code></td>
+<td>counter</td>
+<td><code>code</code>, <code>route</code></td>
+<td>Actual HTTP headers by bounded canonical route/status, includes refusals; not stream success.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_kv_cache_pages_free</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>KV pages of 256 tokens the admitted sequences do not reserve; admission view, not allocator memory.</td>
+<td><code>let Some((total, free, ratio)) = kv_pages(used, pool)</code>; <code>let Some((used, pool)) = *self.capacity.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_kv_cache_pages_total</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>KV pages of 256 tokens in the declared pool; admission view, not allocator memory.</td>
+<td><code>let Some((total, free, ratio)) = kv_pages(used, pool)</code>; <code>let Some((used, pool)) = *self.capacity.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_kv_cache_usage_ratio</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Share of the declared KV pool's pages that admitted sequences reserve, 0 to 1; admission view, not allocator memory.</td>
+<td><code>let Some((total, free, ratio)) = kv_pages(used, pool)</code>; <code>let Some((used, pool)) = *self.capacity.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_kv_pool_tokens</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Declared planned KV token capacity; not GPU free memory.</td>
+<td><code>let Some((used, pool)) = *self.capacity.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_kv_pool_tokens_used</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Tokens reserved by admitted sequences; not allocator usage; refreshed after engine steps.</td>
+<td><code>let Some((used, pool)) = *self.capacity.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefill_tokens_cached_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Prompt tokens restored from prefix cache, at restore time, not actual backend prefill.</td>
+<td><code>let Some(p) = *self.prefill.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefill_tokens_processed_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Prompt tokens reported advanced by successful backend prefill slices, excludes cache restores; includes later failed or cancelled requests.</td>
+<td><code>let Some(p) = *self.prefill.lock().unwrap_or_else(&#124;e&#124; e.into_inner())</code></td>
+</tr>
+<tr>
+<td><code>rexl3_request_e2e_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>HTTP middleware entry to generation task terminal result, success or error; excludes client cancellation; not network flush.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_request_preprocessing_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>HTTP entry through body parse, template, tokenization and image preparation to engine submit, for submitted requests.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_request_queue_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>Engine FIFO enqueue to successful slot admission; excludes inbox/preprocessing and rejected queue timeouts.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_request_ttft_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>HTTP middleware entry to first engine token batch observed by decoder; includes body/preprocessing/inbox/queue/prefill, not SSE flush.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_requests_completed_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Admitted requests successfully completed by the engine; excludes failures and cancellations.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_slots_total</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Resolved configured concurrent sequence slots; slots used equals active plus prefilling.</td>
+<td><code>slots &gt; 0 &amp;&amp; self.snapshot_at.lock().unwrap_or_else(&#124;e&#124; e.into_inner()).is_some()</code></td>
+</tr>
+<tr>
+<td><code>rexl3_sse_terminal_total</code></td>
+<td>counter</td>
+<td><code>outcome</code></td>
+<td>Stream outcomes observed when terminal event is polled by HTTP body, or body dropped before terminal; not TCP acknowledgement.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_token_batch_itl_seconds</code></td>
+<td>histogram</td>
+<td>-</td>
+<td>Gaps between consecutive engine token batches observed by decoder; batches not tokens and not SSE chunks.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_token_batches_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Nonempty engine token batches produced, including the first batch; not SSE events or client flushes.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_vision_cache_bytes</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Bytes the cached image encodings are charged; an upper bound of their feature bytes.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_vision_cache_evictions_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Cache entries given up for the byte budget, or for a live encode that found the feature budget exhausted.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_vision_cache_hits_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Images answered from the vision feature cache: no decode, preprocessing or encoder pass.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_vision_cache_misses_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Images the vision feature cache did not hold, so they were decoded, preprocessed and encoded.</td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-serve-cratesserversrcprefix_metricsrs"><code>rexl3-serve</code>: <code>crates/server/src/prefix_metrics.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrcprefix_metricsrs" title="Permanent link">&para;</a></h2>
+<p><code>/metrics</code> text for the prefix cache (<code>gb_engine::PrefixStats</code>): lookups, hits, tokens saved, inserts, evictions, and what the cache holds. Counters only grow; a client that wants one workload's hit rate reads them before and after and subtracts.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_prefix_cache_budget_bytes</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Bytes reserved for the cache at boot.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_bytes</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Bytes of the cache's budget the entries hold (snapshot slots, plus distinct pages when the cache reserved pages).</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_captures_discarded_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Snapshots released unused because their sequence failed or was cancelled while prefilling.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_checkpoints_superseded_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Checkpoint snapshots released because a later checkpoint of the same prefill replaced them.</td>
+<td><code>s.long_prefill_policy</code>; <code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_checkpoints_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Checkpoint snapshots a long prefill took (progressive cuts).</td>
+<td><code>s.long_prefill_policy</code>; <code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_duplicates_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Snapshots dropped because the prefix was stored already.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_enabled</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>1 when the engine runs a prefix cache.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_entries</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Entries stored.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_evicted_for_pages_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Evictions made to fit a new entry's pages in the page budget.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_evicted_for_slots_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Evictions made to free a snapshot slot for a capture.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_evictions_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Entries evicted (least recently used first, a prefix hit at least twice last; for a snapshot slot, those their conversation has passed before all others).</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_hit_ratio</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Hits per lookup since boot.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_hits_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Lookups that found a stored prefix and resumed from it.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_inserts_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Snapshots stored.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_kept_on_cancel_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Snapshots of a cancelled prefill offered to the cache instead of discarded (progressive cuts on).</td>
+<td><code>s.long_prefill_policy</code>; <code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_lookup_tokens_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Prompt tokens of the requests that looked the cache up.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_lookups_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests that looked the prefix cache up (above 128 prompt tokens, text, not opted out).</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_no_room_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Snapshots dropped because they could not fit.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_page_blocks</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>KV pages reserved for the cache.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_pages</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Distinct KV pages the entries hold.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_pool_pages</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>KV pool pages the cache may hold while idle (--prefix-cache pool: it reserves none of its own).</td>
+<td><code>s.pool_pages &gt; 0</code>; <code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_refused_by_value_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Snapshots not stored because the room was held by entries of more value (size-aware eviction).</td>
+<td><code>s.long_prefill_policy</code>; <code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_restore_failures_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Restores that failed (the entry was dropped and the prompt prefilled cold).</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_snapshot_slots</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Snapshot slots reserved for the cache.</td>
+<td><code>s.enabled</code></td>
+</tr>
+<tr>
+<td><code>rexl3_prefix_cache_tokens_saved_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Prompt tokens a hit did not prefill.</td>
+<td><code>s.enabled</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-serve-cratesserversrcspec_metricsrs"><code>rexl3-serve</code>: <code>crates/server/src/spec_metrics.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrcspec_metricsrs" title="Permanent link">&para;</a></h2>
+<p><code>/metrics</code> text for the engine's speculation counters (<code>gb_spec::stats</code>): per-position acceptance by sampling mode and stream count, the draft-confidence histogram, and the milliseconds of each phase of a decode round by stream count.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_round_draft_streams_total</code></td>
+<td>counter</td>
+<td><code>streams</code></td>
+<td>Streams that asked the drafter for drafts, summed over rounds, by streams in the round.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_round_phase_seconds_total</code></td>
+<td>counter</td>
+<td><code>phase</code>, <code>streams</code></td>
+<td>Engine-thread wall seconds in each phase of a decode round (draft, verify, commit; plan: a tree round's search and row allocation), by streams in the round.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_round_streams_total</code></td>
+<td>counter</td>
+<td><code>streams</code></td>
+<td>Decode rounds, by how many streams ran in them (the last label also counts wider rounds).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_round_verify_rows_total</code></td>
+<td>counter</td>
+<td><code>streams</code></td>
+<td>Rows of the verify step summed over rounds, by streams in the round.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_conf_accepted_total</code></td>
+<td>counter</td>
+<td><code>ge</code>, <code>kind</code>, <code>mode</code>, <code>position</code></td>
+<td>Draft positions accepted, by the draft's own confidence (kind: score or margin; bin lower edge in <code>ge</code>).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_conf_reached_total</code></td>
+<td>counter</td>
+<td><code>ge</code>, <code>kind</code>, <code>mode</code>, <code>position</code></td>
+<td>Draft positions tested, by the draft's own confidence (kind: score or margin; bin lower edge in <code>ge</code>).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_position_accepted_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>position</code>, <code>streams</code></td>
+<td>Rounds in which the draft at this position equalled the target's sample.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_position_offered_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>position</code>, <code>streams</code></td>
+<td>Rounds in which the drafter produced a draft at this position.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_position_reached_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>position</code>, <code>streams</code></td>
+<td>Rounds in which every earlier draft was accepted, so this position was tested against the target.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_position_verified_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>position</code>, <code>streams</code></td>
+<td>Rounds in which the verify window carried the draft at this position.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_seq_rounds_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>streams</code></td>
+<td>Sequence-rounds recorded in the position counters.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_accepted_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Drafts accepted in tree rounds (length of the accepted path past the anchor).</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_copy_accepted_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Copied tokens on the accepted path.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_copy_nodes_verified_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Copied tokens verified.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_copy_predicted_accepted_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Sum of the probabilities of the verified copied tokens: what the allocation expected copy_accepted_total to be.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_copy_rounds_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Sequence-rounds whose tree carried a copy branch (tokens copied from the stream's own text, hung off the draft's picks).</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_depth_accepted_total</code></td>
+<td>counter</td>
+<td><code>depth</code>, <code>mode</code></td>
+<td>Rounds in which the accepted path reached this depth.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_depth_tested_total</code></td>
+<td>counter</td>
+<td><code>depth</code>, <code>mode</code></td>
+<td>Rounds in which the walk reached the depth above at a node that had a child in the window.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_depth_verified_total</code></td>
+<td>counter</td>
+<td><code>depth</code>, <code>mode</code></td>
+<td>Nodes verified at this depth (1: a child of the anchor).</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_nodes_offered_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Nodes the tree search ranked, before the row allocation cut the tree.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_nodes_verified_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Nodes verified (drafted tokens in a tree round: rows past the anchor).</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_predicted_accepted_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Sum of the calibrated probabilities of the verified nodes: what the allocation expected accepted_total to be.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_rank_accepted_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>rank</code></td>
+<td>Accepted-path nodes whose accepted child had this sibling rank.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_rank_offered_total</code></td>
+<td>counter</td>
+<td><code>mode</code>, <code>rank</code></td>
+<td>Accepted-path nodes that had a child of this sibling rank (0: ranked first) in the window.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+<tr>
+<td><code>rexl3_spec_tree_rounds_total</code></td>
+<td>counter</td>
+<td><code>mode</code></td>
+<td>Sequence-rounds whose verify window carried a draft tree.</td>
+<td><code>!(s.trees.iter().all(&#124;t&#124; t.rounds == 0))</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-serve-cratesserversrcstructuredrs"><code>rexl3-serve</code>: <code>crates/server/src/structured.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrcstructuredrs" title="Permanent link">&para;</a></h2>
+<p>Structured output: <code>response_format</code> <code>json_object</code> and <code>json_schema</code> on chat completions, enforced token by token through the engine's constrained sampling (<code>gb_engine::constraint</code>) with a grammar compiled by llguidance (MIT, <code>THIRD_PARTY_NOTICES.md</code>).</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_structured_full_rows_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Filtered rows whose most likely tokens held too few allowed ones, so the whole row was read.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_grammar_cache_entries</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Compiled grammars the cache holds.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_grammar_cache_evictions_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Compiled grammars evicted from the cache, least recently used first.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_grammar_cache_lookups_total</code></td>
+<td>counter</td>
+<td><code>result</code></td>
+<td>Structured requests by whether their compiled grammar was cached (hit) or compiled (miss).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_grammar_compiles_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Grammars compiled by llguidance: one per cache miss, a refused schema included.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_grammar_seconds_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Engine-thread time spent in the grammar (masks, draft checks, commits).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_grammar_setup_seconds_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Time building each structured request's matcher: the cache lookup, and the compile on a miss.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_requests_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Chat requests served under a grammar (response_format, a forced tool_choice, or strict tools).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_structured_tokens_total</code></td>
+<td>counter</td>
+<td><code>kind</code></td>
+<td>Constrained rows by how the grammar decided them: filtered (the model chose among the allowed tokens) or forced (one token allowed). fallback stays 0: no token is chosen without the model.</td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-serve-cratesserversrctp_metricsrs"><code>rexl3-serve</code>: <code>crates/server/src/tp_metrics.rs</code><a class="headerlink" href="#rexl3-serve-cratesserversrctp_metricsrs" title="Permanent link">&para;</a></h2>
+<p><code>/metrics</code> text and the <code>/health</code> object for a tensor-parallel group (<code>gb_model::tp_status</code>): rank 0's view of each follower (state, last ack, lag in commands, last frame age, ping round trip, acks, divergences) and of the group (commands sent, settled, the loss).</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_tp_acks_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Acknowledgements received from all followers.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_commands_sent_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Commands rank 0 has sent to every follower (the lockstep sequence number).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_group_lost_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Tensor-parallel groups this process has lost (a lost group is fatal: the process exits and is restarted whole).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_group_up</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>1 while the group is whole (no rank has been lost), 0 once it is lost.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_acked_seq</code></td>
+<td>gauge</td>
+<td><code>rank</code></td>
+<td>The highest command the follower has acknowledged.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_acks_total</code></td>
+<td>counter</td>
+<td><code>rank</code></td>
+<td>Acknowledgements received from the follower.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_diverged_total</code></td>
+<td>counter</td>
+<td><code>rank</code></td>
+<td>Acknowledgements whose result differed from rank 0's (the group is lost at the first).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_lag_commands</code></td>
+<td>gauge</td>
+<td><code>rank</code></td>
+<td>Commands sent to the follower and not yet acknowledged (a straggler shows here).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_last_frame_age_seconds</code></td>
+<td>gauge</td>
+<td><code>rank</code></td>
+<td>Seconds since the last frame (ack or pong) from the follower; the peer timeout is the limit.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_ping_rtt_seconds</code></td>
+<td>gauge</td>
+<td><code>rank</code></td>
+<td>The last ping's round trip to the follower, once one has completed.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_queued_frames</code></td>
+<td>gauge</td>
+<td><code>rank</code></td>
+<td>Frames queued for the follower and not yet written.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_sent_bytes_total</code></td>
+<td>counter</td>
+<td><code>rank</code></td>
+<td>Bytes written to the follower (pings excluded).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_state</code></td>
+<td>gauge</td>
+<td><code>rank</code>, <code>state</code></td>
+<td>One series per follower and state (up, lost, closed), 1 for the current one.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_rank_up</code></td>
+<td>gauge</td>
+<td><code>rank</code></td>
+<td>1 while the follower's link is open, 0 once it has ended.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_ranks</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Ranks in the tensor-parallel group, rank 0 included.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_tp_settled_seq</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>The highest command every follower has acknowledged and agreed on.</td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+<h2 id="rexl3-router-cratesroutersrchandlersrs"><code>rexl3-router</code>: <code>crates/router/src/handlers.rs</code><a class="headerlink" href="#rexl3-router-cratesroutersrchandlersrs" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Type</th>
+<th>Labels</th>
+<th>Help</th>
+<th>Only when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>rexl3_router_affinity_entries</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Bindings currently held.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_affinity_evictions_total</code></td>
+<td>counter</td>
+<td><code>reason</code></td>
+<td>Bindings dropped, by reason.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_affinity_key_source_total</code></td>
+<td>counter</td>
+<td><code>source</code></td>
+<td>Affinity keys by origin.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_affinity_requests_total</code></td>
+<td>counter</td>
+<td><code>result</code></td>
+<td>Selections by affinity outcome.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_admin_state</code></td>
+<td>gauge</td>
+<td><code>backend</code>, <code>state</code></td>
+<td>1 for the backend's operator state.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_errors_total</code></td>
+<td>counter</td>
+<td><code>backend</code>, <code>kind</code></td>
+<td>Failed attempts by kind.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_failovers_total</code></td>
+<td>counter</td>
+<td><code>backend</code></td>
+<td>Requests that left this backend for another.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_inflight</code></td>
+<td>gauge</td>
+<td><code>backend</code></td>
+<td>Requests in flight (held to the end of the response body).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_requests_total</code></td>
+<td>counter</td>
+<td><code>backend</code></td>
+<td>Attempts dispatched to the backend.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_responses_total</code></td>
+<td>counter</td>
+<td><code>backend</code>, <code>class</code></td>
+<td>Backend responses by status class.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_routable</code></td>
+<td>gauge</td>
+<td><code>backend</code></td>
+<td>1 while the backend takes new requests (healthy and enabled).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backend_up</code></td>
+<td>gauge</td>
+<td><code>backend</code></td>
+<td>1 while the backend is healthy.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_backends</code></td>
+<td>gauge</td>
+<td>-</td>
+<td>Backends known to the router.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_body_over_replay_cap_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests whose body exceeded the replay cap (streamed through, never retried).</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_client_disconnects_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Clients that left before the response body ended.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_failovers_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests re-sent to another backend before any response byte.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_health_transitions_total</code></td>
+<td>counter</td>
+<td><code>backend</code>, <code>to</code></td>
+<td>Health state changes.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_no_backend_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests refused because no backend was routable.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_probes_total</code></td>
+<td>counter</td>
+<td><code>backend</code>, <code>result</code></td>
+<td>Health probes by result.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>rexl3_router_requests_total</code></td>
+<td>counter</td>
+<td>-</td>
+<td>Requests accepted by the proxy path.</td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+<h2 id="inputs">Inputs<a class="headerlink" href="#inputs" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>crates/router/src/handlers.rs</code></li>
+<li><code>crates/server/src/build_info.rs</code></li>
+<li><code>crates/server/src/graph_metrics.rs</code></li>
+<li><code>crates/server/src/http.rs</code></li>
+<li><code>crates/server/src/latency.rs</code></li>
+<li><code>crates/server/src/observability.rs</code></li>
+<li><code>crates/server/src/prefix_metrics.rs</code></li>
+<li><code>crates/server/src/reasoning_caps.rs</code></li>
+<li><code>crates/server/src/spec_metrics.rs</code></li>
+<li><code>crates/server/src/structured.rs</code></li>
+<li><code>crates/server/src/tp_metrics.rs</code></li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../api/" class="md-footer__link md-footer__link--prev" aria-label="Previous: OpenAPI document">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                OpenAPI document
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../models/" class="md-footer__link md-footer__link--next" aria-label="Next: Models and profiles">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Models and profiles
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.copy", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

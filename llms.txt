@@ -1,0 +1,53 @@
+# REXL3
+
+> Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.
+
+## Start
+
+- [REXL3](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/index.md): REXL3 serves EXL3-quantized language models on NVIDIA GB10 machines through an OpenAI-compatible API.
+
+## User guide
+
+- [Choosing a model and profile](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/choosing-a-model.md): A **runtime** is one model, packed and sealed for REXL3.
+- [FAQ](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/faq.md): Short answers to questions a first-time user asks.
+- [For agents](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/for-agents.md): This page is for an AI agent that installs, runs or calls REXL3 for a person.
+- [Install and doctor](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/install.md): This page explains each step of the quick start: what it does, what success looks like, and where to look when it does not succeed.
+- [Known issues](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/known-issues.md): This page lists the known issues of each model, with who is affected and what to do.
+- [Launcher command reference](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/launcher.md): Every runtime bundle has one entry point, `./launch.sh`, in the bundle directory.
+- [Quantize a checkpoint](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/quantize-to-serve.md): This page takes you from a Hugging Face model id, or a checkpoint already on disk, to that model answering on `/v1/chat/completions` on one GB10.
+- [Quick start](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/quick-start.md): This page takes one model from a release to a running, OpenAI-compatible server on one NVIDIA GB10 machine.
+- [Securing the endpoint](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/security.md): The server speaks plain HTTP.
+- [Single-node setup](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/single-node.md): A single-node profile runs the whole model on one GB10.
+- [Troubleshooting](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/troubleshooting.md): This page is keyed by the name the launcher or the server prints.
+- [Add a second node](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/two-node.md): A two-node profile splits one model across two GB10 machines with tensor parallelism.
+- [Upgrading](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/upgrading.md): This page collects every change that affects an upgrade, from v0.1.0 to the current release, so you can move from any earlier release in one read.
+- [API reference](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api.md): The server, `rexl3-serve`, speaks an OpenAI-compatible HTTP API.
+- [Chat completions](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/chat-completions.md): `POST /v1/chat/completions` answers a conversation.
+- [Errors and limits](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/errors-and-limits.md): Every error is JSON in the OpenAI shape:
+- [Other endpoints](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/other-endpoints.md): Plain text completion: the prompt is used as it is, with no chat template.
+- [Prefix cache](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/prefix-cache.md): The server keeps the state of earlier prompts and reuses it when a new prompt begins with the same tokens.
+- [Thinking and effort](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/thinking.md): Models that reason return their thinking separately from the answer:
+- [Tools](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/tools.md): Send OpenAI-style function tools.
+- [Images](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/user/api/vision.md): Profiles that accept images take them inline, in a `user` message's content parts, as a base64 `data:` URI.
+
+## Technical
+
+- [Architecture](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/architecture.md): REXL3 is one Rust workspace that builds a server, a cluster launcher, a router and a quantizer.
+- [Cluster transport](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/cluster-transport.md): This page explains how REXL3 serves one model across two GB10 machines: what each machine holds, what crosses the network, how the two processes agree before they serve, and why the output is the same
+- [Contributing](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/contributing.md): This page summarises how a change to REXL3 is verified before it lands, and what makes a contribution easy to accept.
+- [Licence](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/licence.md): Three licence layers apply when you run REXL3.
+- [Memory planning](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/memory-planning.md): On a GB10 the GPU and the operating system share one pool of memory, and running out of it can hang the whole machine.
+- [Model families](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/model-families.md): A model family is the engine code for one model architecture: its configuration, how a pack is loaded, its layers, its memory model, its drafters and its chat format.
+- [Prefix cache](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/prefix-cache.md): The prefix cache lets a request skip the prefill of tokens an earlier request already processed.
+- [Qualification](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/qualification.md): Every runtime in a release is qualified on the hardware it ships for, with the exact binary, profile and model files the release contains, before it is sealed.
+- [The quantizer](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/quantizer.md): `rexl3-quant` is REXL3's EXL3 quantizer.
+- [Reading a receipt](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/reading-a-receipt.md): Every model in a release comes with an approval record, `<runtime-id>-v<N>-approval.json`.
+- [Releases](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/releases.md): This page says what a REXL3 release is, what it holds, how to check what you downloaded, and how a model's runtime version relates to the engine version.
+- [Reproducible builds](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/reproducible-builds.md): One engine commit builds to the same binaries, byte for byte, on any matching machine, in any directory, for any user, from an empty target directory or an old one.
+- [Speculation and exactness](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/technical/speculation-and-exactness.md): REXL3 drafts tokens ahead and checks them in one step, which is speculative decoding.
+
+## Reference
+
+- [OpenAPI document](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/reference/api.md): openapi.json describes the HTTP API of `rexl3-serve` as an OpenAPI 3.1 document.
+- [Metrics](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/reference/metrics.md): Generated from the sources that write `/metrics` (input digest `5beba6aee5fc`).
+- [Models and profiles](https://rexl3.github.io/REXL3/v0.1.7/v0.1.7/reference/models.md): Generated from the runtime trees (input digest `69661a03074d`).

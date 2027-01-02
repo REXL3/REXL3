@@ -974,8 +974,13 @@ pub fn normalize_messages(messages: &mut Value) -> Result<(), String> {
         for (j, c) in calls.iter_mut().enumerate() {
             let f = if c.get("function").is_some() { c.get_mut("function").unwrap() } else { c };
             if let Some(Value::String(s)) = f.get("arguments") {
-                let parsed: Value = serde_json::from_str(s)
-                    .map_err(|e| format!("messages[{i}].tool_calls[{j}].function.arguments is not JSON: {e}"))?;
+                // A blank string is a replayed call without arguments.
+                let parsed: Value = if s.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(s)
+                        .map_err(|e| format!("messages[{i}].tool_calls[{j}].function.arguments is not JSON: {e}"))?
+                };
                 if !parsed.is_object() {
                     return Err(format!("messages[{i}].tool_calls[{j}].function.arguments must be a JSON object"));
                 }

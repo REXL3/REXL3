@@ -266,6 +266,7 @@ pub fn validate_chat_with(
                     return Err(bad("messages", "tool call function.name must be a string"));
                 }
                 match f.get("arguments") {
+                    Some(Value::String(s)) if s.trim().is_empty() => {} // a call without arguments
                     Some(Value::String(s)) => {
                         if !s.trim_start().starts_with('{') {
                             return Err(bad("messages", "tool call arguments JSON string must contain an object"));

@@ -77,6 +77,8 @@ jobs:
           case "$VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "not a release tag: $VERSION" >&2; exit 1 ;; esac
           newest=$(git tag -l 'v[0-9]*' | sort -V | tail -n1)
           [ "$VERSION" = "$newest" ] || { echo "$VERSION is not the newest release tag ($newest): latest would go back" >&2; exit 1; }
+          # A run by hand builds the tag's pages with main's site settings and tools; in a tag's own run they are the tag's.
+          git checkout --quiet "$GITHUB_SHA" -- mkdocs.yml tools/docs_site
           tools/docs_site/build.sh "$RUNNER_TEMP/check" >/dev/null
           VENV=$(ls -d "$HOME/.cache/rexl3-docs-site"/*/ | head -n1)
           export PATH="${VENV%/}/bin:$PATH" # mike starts mkdocs by its name

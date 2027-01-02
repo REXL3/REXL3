@@ -10,12 +10,14 @@ edit_uri: ""
 copyright: REXL3 is AGPL-3.0-only. Model weights keep their own licences.
 
 docs_dir: docs
+# The theme's styles, scripts and icon go to assets/, and this list applies to them too.
 exclude_docs: |
   /*
   !/index.md
   !/user/
   !/technical/
   !/reference/
+  !/assets/
 
 theme:
   name: material

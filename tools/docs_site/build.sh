@@ -20,4 +20,8 @@ NO_MKDOCS_2_WARNING=1 "$VENV/bin/mkdocs" build --strict --site-dir "$OUT"
 for f in llms.txt llms-full.txt index.md; do
   [ -s "$OUT/$f" ] || { printf 'DOCS_SITE_INCOMPLETE: %s is missing or empty\n' "$f" >&2; exit 1; }
 done
+missing=$(grep -ohE '(href|src)="?[^" >]*assets/[^" >]+' "$OUT/index.html" | sed -E 's/^(href|src)="?//' | sort -u | while read -r f; do
+  [ -s "$OUT/$f" ] || printf ' %s' "$f"; done)
+[ -z "$missing" ] && ls "$OUT"/assets/stylesheets/main.*.css "$OUT"/assets/javascripts/bundle.*.js >/dev/null ||
+  { printf 'DOCS_SITE_INCOMPLETE: the theme files are missing:%s\n' "$missing" >&2; exit 1; }
 printf 'DOCS_SITE_BUILT: %s\n' "$OUT"

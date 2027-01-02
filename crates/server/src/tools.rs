@@ -121,8 +121,17 @@ impl ToolSchemas {
             },
             Some("null") => Value::Null,
             Some("object") | Some("array") => parsed().unwrap_or_else(|| Value::String(raw.to_string())),
-            // not in the schema (or an exotic type): JSON when it parses to something structured, else the text
-            _ => parsed().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(raw.to_string())),
+            // not in the schema, or a schema with no single type: JSON when it parses to something structured, else the text. Text
+            // that reads as a kind the schema does not admit (`12345` for `string | null`) stays text when a string is admitted.
+            _ => parsed()
+                .filter(|v| !v.is_string())
+                .filter(|v| {
+                    self.param_schema(func, key).is_none_or(|(s, root)| {
+                        let admits = |v: &Value| crate::formats::glm::tools::admits(s, root, v);
+                        admits(v) || !admits(&Value::String(String::new()))
+                    })
+                })
+                .unwrap_or_else(|| Value::String(raw.to_string())),
         }
     }
 

@@ -246,6 +246,47 @@ pub const FUNCTION_BLOCK_TOOL_SYNTAX: ToolSyntax =
 pub const DSML_OPEN: &str = "<｜DSML｜ invoke";
 pub const DSML_CLOSE: &str = "</｜DSML｜ invoke>";
 
+/// What closes the whole block of DSML calls, in every spelling read.
+const DSML_BLOCK_CLOSES: [&str; 9] = [
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜ tool_calls>",
+    "</｜DSML｜tool_calls>",
+    "</｜DSML｜ function_calls>",
+    "</｜DSML｜function_calls>",
+    "</tool calls>",
+    "</function_calls>",
+    "</calls>",
+];
+
+/// Tags around the calls that carry nothing.
+const DSML_DROPPED: [&str; 10] = [
+    "<｜DSML｜ calls>",
+    "<｜DSML｜calls>",
+    "<｜DSML｜ tool_calls>",
+    "<｜DSML｜tool_calls>",
+    "<｜DSML｜ function_calls>",
+    "<｜DSML｜function_calls>",
+    "<tool calls>",
+    "<function_calls>",
+    "</call>",
+    "</calls>",
+];
+
+/// Other spellings of the call and parameter tags, and the one the parser reads.
+const DSML_ALIASES: [(&str, &str); 10] = [
+    ("<｜DSML｜invoke", "<｜DSML｜ invoke"),
+    ("<invoke ", "<｜DSML｜ invoke "),
+    ("<tool ", "<｜DSML｜ invoke "),
+    ("</｜DSML｜invoke>", "</｜DSML｜ invoke>"),
+    ("</invoke>", "</｜DSML｜ invoke>"),
+    ("</tool>", "</｜DSML｜ invoke>"),
+    ("<｜DSML｜parameter", "<｜DSML｜ parameter"),
+    ("<parameter ", "<｜DSML｜ parameter "),
+    ("</｜DSML｜parameter>", "</｜DSML｜ parameter>"),
+    ("</parameter>", "</｜DSML｜ parameter>"),
+];
+
 /// DeepSeek-V4.1 DSML tool syntax (`<｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter name="..." string="true|false">...`).
 pub const DSML_TOOL_SYNTAX: ToolSyntax = ToolSyntax { open: DSML_OPEN, close: DSML_CLOSE, parse: parse_dsml_call, bare: None };
 
@@ -719,59 +760,11 @@ impl ToolSplitter {
         let ToolSyntax { open, close, parse, bare } = self.syntax;
         self.buf.push_str(text);
         if open == DSML_OPEN {
-            for cw in [
-                "</｜DSML｜ calls>",
-                "</｜DSML｜calls>",
-                "</｜DSML｜ tool_calls>",
-                "</｜DSML｜tool_calls>",
-                "</｜DSML｜ function_calls>",
-                "</｜DSML｜function_calls>",
-                "</tool calls>",
-                "</function_calls>",
-                "</calls>",
-            ] {
-                if let Some(pos) = self.buf.find(cw) {
-                    self.buf.truncate(pos);
-                    self.closed = true;
-                    break;
-                }
+            if let Some(at) = DSML_BLOCK_CLOSES.iter().find_map(|t| self.buf.find(t)) {
+                self.buf.truncate(at);
+                self.closed = true;
             }
-            for w in [
-                "<｜DSML｜ calls>",
-                "</｜DSML｜ calls>",
-                "<｜DSML｜calls>",
-                "</｜DSML｜calls>",
-                "<｜DSML｜ tool_calls>",
-                "</｜DSML｜ tool_calls>",
-                "<｜DSML｜tool_calls>",
-                "</｜DSML｜tool_calls>",
-                "<｜DSML｜ function_calls>",
-                "</｜DSML｜ function_calls>",
-                "<｜DSML｜function_calls>",
-                "</｜DSML｜function_calls>",
-                "<tool calls>",
-                "</tool calls>",
-                "<function_calls>",
-                "</function_calls>",
-                "</call>",
-                "</calls>",
-            ] {
-                if self.buf.contains(w) {
-                    self.buf = self.buf.replace(w, "");
-                }
-            }
-            for (from, to) in [
-                ("<｜DSML｜invoke", "<｜DSML｜ invoke"),
-                ("<invoke ", "<｜DSML｜ invoke "),
-                ("<tool ", "<｜DSML｜ invoke "),
-                ("</｜DSML｜invoke>", "</｜DSML｜ invoke>"),
-                ("</invoke>", "</｜DSML｜ invoke>"),
-                ("</tool>", "</｜DSML｜ invoke>"),
-                ("<｜DSML｜parameter", "<｜DSML｜ parameter"),
-                ("<parameter ", "<｜DSML｜ parameter "),
-                ("</｜DSML｜parameter>", "</｜DSML｜ parameter>"),
-                ("</parameter>", "</｜DSML｜ parameter>"),
-            ] {
+            for (from, to) in DSML_DROPPED.iter().chain(&DSML_BLOCK_CLOSES).map(|t| (*t, "")).chain(DSML_ALIASES) {
                 if self.buf.contains(from) {
                     self.buf = self.buf.replace(from, to);
                 }
@@ -882,21 +875,9 @@ impl ToolSplitter {
                     partial = partial.max(self.buf.len() - at);
                 }
                 if open == DSML_OPEN {
-                    for w in [
-                        "<｜DSML｜ calls>",
-                        "</｜DSML｜ calls>",
-                        "<｜DSML｜calls>",
-                        "</｜DSML｜calls>",
-                        "<｜DSML｜invoke",
-                        "<｜DSML｜ tool_calls>",
-                        "<｜DSML｜ function_calls>",
-                        "<invoke ",
-                        "<tool ",
-                        "<tool calls>",
-                        "</call>",
-                        "</calls>",
-                        "</invoke>",
-                    ] {
+                    // every tag read above may still be arriving
+                    let aliases = DSML_ALIASES.iter().map(|(from, _)| from);
+                    for w in DSML_DROPPED.iter().chain(&DSML_BLOCK_CLOSES).chain(aliases) {
                         partial = partial.max(partial_marker(&self.buf, w));
                     }
                 }
